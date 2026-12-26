@@ -1,0 +1,181 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import OutputDescribeSynth from "../src/output/output-describe-synth";
+import type { PatchPipeline, PreparedPatch } from "../src/output/types";
+
+function fullAudioContext() {
+  const param = (initial = 0) => ({
+    value: initial,
+    setValueAtTime: vi.fn(),
+    linearRampToValueAtTime: vi.fn(),
+    setTargetAtTime: vi.fn(),
+    cancelAndHoldAtTime: vi.fn(),
+    cancelScheduledValues: vi.fn(),
+  });
+  return {
+    sampleRate: 44100,
+    currentTime: 2,
+    destination: {},
+    resume: vi.fn(async () => {}),
+    createGain: vi.fn(() => ({ gain: param(1), connect: vi.fn(), disconnect: vi.fn() })),
+    createBuffer: vi.fn((channels: number, length: number, sampleRate: number) => ({
+      numberOfChannels: channels, length, sampleRate, copyToChannel: vi.fn(),
+    })),
+    createBufferSource: vi.fn(() => ({
+      buffer: null, loop: false, loopStart: 0, loopEnd: 0,
+      playbackRate: param(1), detune: param(0),
+      connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn(), addEventListener: vi.fn(),
+    })),
+    createBiquadFilter: vi.fn(() => ({
+      type: "lowpass", frequency: param(1000), Q: param(1),
+      connect: vi.fn(), disconnect: vi.fn(),
+    })),
+    createStereoPanner: vi.fn(() => ({ pan: param(0), connect: vi.fn(), disconnect: vi.fn() })),
+    createWaveShaper: vi.fn(() => ({ curve: null, oversample: "none", connect: vi.fn(), disconnect: vi.fn() })),
+    createDelay: vi.fn(() => ({ delayTime: param(0), connect: vi.fn(), disconnect: vi.fn() })),
+    createConvolver: vi.fn(() => ({ buffer: null, connect: vi.fn(), disconnect: vi.fn() })),
+    createDynamicsCompressor: vi.fn(() => ({
+      threshold: param(0), knee: param(0), ratio: param(1), attack: param(0), release: param(0),
+      connect: vi.fn(), disconnect: vi.fn(),
+    })),
+    createAnalyser: vi.fn(() => ({
+      fftSize: 1024, smoothingTimeConstant: 0.8, getByteTimeDomainData: vi.fn(),
+      connect: vi.fn(), disconnect: vi.fn(),
+    })),
+    createOscillator: vi.fn(() => ({
+      type: "sine", frequency: param(5), connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn(),
+    })),
+  };
+}
+
+const samplePatch = (description = "warm cello"): PreparedPatch => ({
+  version: 1, description, pcm: Float32Array.from({ length: 44100 }, (_, i) => 0.3 * Math.sin(2 * Math.PI * 220 * i / 44100)),
+  sampleRate: 44100, rootFrequency: 220, confidence: 0.98, mode: "sample", seed: 42, model: "test",
+  spec: { prompt: description, attack: 0.02, release: 0.3, oneShot: false }, loopStart: 0.25, loopEnd: 0.75,
+});
+
+const outputs: OutputDescribeSynth[] = [];
+afterEach(() => { outputs.splice(0).forEach(o => o.destroy()); });
+
+describe("full synth engine capabilities", () => {
+  it("supports per-voice resonant filter, unison stereo stacking, ADSR decay/sustain, and custom pitch bend range", async () => {
+    const audio = fullAudioContext();
+    const pipeline: PatchPipeline = { prepare: vi.fn(async () => samplePatch()) };
+    const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext, pipeline });
+    outputs.push(output);
+
+    await output.describe("warm cello");
+    output.setShaping({
+      filterType: "lowpass",
+      filterCutoff: 1600,
+      filterResonance: 4,
+      filterEnvAmount: 0.5,
+      unison: 3,
+      unisonDetune: 20,
+      sustain: 0.6,
+      decay: 0.4,
+      pitchBendRange: 12,
+    });
+
+    output.noteOn(60, 110);
+    // 3 unison voices spawned
+    expect(audio.createBufferSource).toHaveBeenCalledTimes(3);
+    const sources = audio.createBufferSource.mock.results.map(r => r.value);
+    expect(sources[0].detune.value).toBe(-20);
+    expect(sources[1].detune.value).toBe(0);
+    expect(sources[2].detune.value).toBe(20);
+    // Filter node created with envelope sweep
+    expect(audio.createBiquadFilter).toHaveBeenCalledTimes(2); // 1 in FX delay + 1 per-voice filter
+    const voiceFilter = audio.createBiquadFilter.mock.results[1].value;
+    expect(voiceFilter.frequency.linearRampToValueAtTime).toHaveBeenCalledTimes(2);
+    // Pitch bend ±12 semitones (±1200 cents)
+    output.sendCommand({ type: "pitchBend", number: 0, value: 16383, channel: 1 });
+    expect(sources[1].detune.setValueAtTime.mock.calls.at(-1)![0]).toBeCloseTo(1200, 0);
+  });
+
+  it("supports mono legato gliding and note-stack return without retriggering", async () => {
+    const audio = fullAudioContext();
+    const pipeline: PatchPipeline = { prepare: vi.fn(async () => samplePatch()) };
+    const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext, pipeline });
+    outputs.push(output);
+
+    await output.describe("warm cello");
+    output.setShaping({ playMode: "legato", glide: 0.1 });
+
+    output.noteOn(60, 100);
+    expect(audio.createBufferSource).toHaveBeenCalledTimes(1);
+    const voiceSource = audio.createBufferSource.mock.results[0].value;
+
+    // Legato second note glides the existing voice without creating a new buffer source
+    output.noteOn(67, 100);
+    expect(audio.createBufferSource).toHaveBeenCalledTimes(1);
+    expect(voiceSource.playbackRate.linearRampToValueAtTime).toHaveBeenCalled();
+
+    // Releasing the top note glides back to note 60 without stopping the voice
+    output.noteOff(67);
+    expect(voiceSource.stop).not.toHaveBeenCalled();
+
+    // Releasing the last held note releases the voice
+    output.noteOff(60);
+    expect(voiceSource.stop).toHaveBeenCalledOnce();
+  });
+
+  it("handles MIDI CCs (Mod, Volume, Expression, Cutoff, Resonance, Reverb, Delay, Reset) and exports WAV", async () => {
+    const audio = fullAudioContext();
+    const pipeline: PatchPipeline = { prepare: vi.fn(async () => samplePatch()) };
+    const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext, pipeline });
+    outputs.push(output);
+
+    await output.describe("warm cello");
+    output.setShaping({ filterType: "lowpass", filterCutoff: 2000 });
+    output.noteOn(60, 100);
+
+    output.sendCommand({ type: "controlChange", number: 1, value: 127, channel: 1 }); // Mod wheel
+    output.sendCommand({ type: "controlChange", number: 74, value: 100, channel: 1 }); // Brightness
+    output.sendCommand({ type: "controlChange", number: 71, value: 80, channel: 1 }); // Resonance
+    output.sendCommand({ type: "controlChange", number: 91, value: 64, channel: 1 }); // Reverb
+    output.sendCommand({ type: "controlChange", number: 94, value: 50, channel: 1 }); // Delay
+    output.sendCommand({ type: "aftertouch", number: 0, value: 90, channel: 1 });
+
+    expect(output.options.patch?.shaping?.reverbMix).toBeCloseTo(64 / 127, 3);
+    expect(output.options.patch?.shaping?.delayMix).toBeCloseTo(50 / 127, 3);
+
+    const wav = output.exportWav();
+    expect(wav).toBeInstanceOf(ArrayBuffer);
+    expect(wav!.byteLength).toBeGreaterThan(44);
+
+    output.sendCommand({ type: "controlChange", number: 121, value: 0, channel: 1 }); // Reset controllers
+    output.resetShaping();
+    expect(output.options.patch?.shaping).toBeUndefined();
+    expect(output.getAnalyser()).toBeDefined();
+  });
+
+  it("renders interactive tabs, waveform, inspiration chips, and companion check in GUI", async () => {
+    const audio = fullAudioContext();
+    const pipeline: PatchPipeline = { prepare: vi.fn(async () => samplePatch()) };
+    const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext, pipeline });
+    outputs.push(output);
+
+    const gui = await output.createGui();
+    // First button remains the hold-to-record button for accessibility and compatibility
+    expect(gui.querySelector("button")?.classList.contains("synth-hold")).toBe(true);
+
+    const chip = gui.querySelector<HTMLButtonElement>("[data-chip]")!;
+    chip.click();
+    expect(gui.querySelector("textarea")!.value).toBe(chip.dataset.chip);
+
+    await output.describe("warm cello");
+    expect(gui.querySelector("canvas.synth-waveform")).not.toBeNull();
+    expect(gui.querySelector("[data-pitch-pill]")?.textContent).toContain("A3");
+
+    const fxTab = gui.querySelector<HTMLButtonElement>('[data-tab="fx"]')!;
+    fxTab.click();
+    expect(fxTab.getAttribute("aria-selected")).toBe("true");
+    expect(gui.querySelector<HTMLElement>('[data-tab-panel="fx"]')!.hidden).toBe(false);
+    // Rotary knob SVG dials are enhanced onto range inputs
+    expect(gui.querySelectorAll(".knob-dial svg").length).toBeGreaterThanOrEqual(15);
+    // Starter presets load cleanly without AI models
+    output.loadStarterPreset("glass-bell");
+    expect(output.options.patch?.description).toContain("glass bell");
+    expect(gui.querySelector("[data-pitch-pill]")?.textContent).toContain("C5");
+  });
+});

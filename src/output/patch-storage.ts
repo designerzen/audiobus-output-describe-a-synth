@@ -1,4 +1,55 @@
-import type { PreparedPatch, SavedPatch } from "./types.js";
+import type { FilterType, PlayMode, PreparedPatch, SavedPatch, SynthShaping } from "./types.js";
+
+const FILTER_TYPES: FilterType[] = ["off", "lowpass", "bandpass", "highpass"];
+const PLAY_MODES: PlayMode[] = ["poly", "mono", "legato"];
+
+function inRange(value: unknown, min: number, max: number): boolean {
+  return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= min && value <= max);
+}
+
+function validateShaping(shaping: unknown): Partial<SynthShaping> | undefined {
+  if (shaping === undefined) return undefined;
+  if (!shaping || typeof shaping !== "object" || Array.isArray(shaping)) {
+    throw new Error("Invalid instrument shaping settings.");
+  }
+  const s = shaping as Record<string, unknown>;
+  if (
+    !inRange(s.decay, 0.005, 5) ||
+    !inRange(s.sustain, 0, 1) ||
+    !inRange(s.transpose, -24, 24) ||
+    !inRange(s.detune, -100, 100) ||
+    !inRange(s.pitchBendRange, 1, 24) ||
+    (s.playMode !== undefined && !PLAY_MODES.includes(s.playMode as PlayMode)) ||
+    !inRange(s.glide, 0, 1) ||
+    (s.reverse !== undefined && typeof s.reverse !== "boolean") ||
+    !inRange(s.trimStart, 0, 0.95) ||
+    !inRange(s.trimEnd, 0.05, 1) ||
+    !inRange(s.crossfadeLoop, 0, 0.15) ||
+    !inRange(s.unison, 1, 3) ||
+    !inRange(s.unisonDetune, 0, 50) ||
+    !inRange(s.unisonSpread, 0, 1) ||
+    !inRange(s.vibratoRate, 0.1, 15) ||
+    !inRange(s.vibratoDepth, 0, 100) ||
+    (s.filterType !== undefined && !FILTER_TYPES.includes(s.filterType as FilterType)) ||
+    !inRange(s.filterCutoff, 60, 20000) ||
+    !inRange(s.filterResonance, 0.5, 18) ||
+    !inRange(s.filterEnvAmount, -1, 1) ||
+    !inRange(s.velocitySensitivity, 0, 1) ||
+    !inRange(s.drive, 0, 1) ||
+    !inRange(s.delayTime, 0.04, 1) ||
+    !inRange(s.delayFeedback, 0, 0.85) ||
+    !inRange(s.delayMix, 0, 1) ||
+    !inRange(s.reverbSize, 0.2, 4) ||
+    !inRange(s.reverbMix, 0, 1) ||
+    !inRange(s.volume, 0, 1.5)
+  ) {
+    throw new Error("Invalid instrument shaping parameter range.");
+  }
+  if (typeof s.trimStart === "number" && typeof s.trimEnd === "number" && s.trimStart >= s.trimEnd) {
+    throw new Error("Invalid instrument trim range.");
+  }
+  return s as Partial<SynthShaping>;
+}
 
 function encode(pcm: Float32Array): string {
   const bytes = new Uint8Array(pcm.length * 2);
@@ -41,10 +92,11 @@ export function restorePatch(value: unknown): PreparedPatch {
     !Number.isFinite(patch.loopStart) || !Number.isFinite(patch.loopEnd)) {
     throw new Error("This is not a valid Describe a Synth instrument file.");
   }
+  const shaping = validateShaping(patch.shaping);
   const pcm = decode(patch.pcm16);
   const originalPcm = patch.originalPcm16 === undefined ? undefined : decode(patch.originalPcm16);
   const duration = pcm.length / patch.sampleRate;
   if (patch.loopStart < 0 || patch.loopStart >= patch.loopEnd || patch.loopEnd > duration) throw new Error("Invalid instrument loop region.");
   const { pcm16: _pcm16, originalPcm16: _original, ...metadata } = patch;
-  return { ...metadata, pcm, originalPcm };
+  return { ...metadata, ...(shaping ? { shaping } : {}), pcm, originalPcm };
 }

@@ -4,7 +4,14 @@ import type { DescribeSynthOptions } from "./output/output-describe-synth.js";
 export { default, EVENT_CONFIGURATION_CHANGED, EVENT_SYNTH_STATE_CHANGED } from "./output/output-describe-synth.js";
 export type { DescribeSynthOptions } from "./output/output-describe-synth.js";
 export type { IAudioOutput } from "./output/output-interface.js";
-export type { NoteCommand, PatchPipeline, PipelineUpdate, PreparedPatch, SavedPatch, SoundSpec, SpeechSession } from "./output/types.js";
+export type { FilterType, NoteCommand, PatchPipeline, PipelineRequest, PipelineUpdate, PlayMode, PreparedPatch, SavedPatch, SoundSpec, SpeechSession, SynthShaping } from "./output/types.js";
+export { DEFAULT_SHAPING, encodeWav, frequencyToNoteInfo, midiToFrequency, midiToNoteName, resolveShaping } from "./output/dsp-utils.js";
+export { MidiBridge, parseMidiMessage } from "./output/midi-bridge.js";
+export type { MidiStatus } from "./output/midi-bridge.js";
+export { Arpeggiator } from "./output/arpeggiator.js";
+export type { ArpMode, ArpOptions, ArpRate } from "./output/arpeggiator.js";
+export { createStarterPatch, STARTER_PRESETS } from "./output/starter-patches.js";
+export type { StarterPresetId } from "./output/starter-patches.js";
 
 /** OutputFactory-compatible metadata; installation and registration belong to the host. */
 export const describeSynthPlugin = {

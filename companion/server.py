@@ -54,6 +54,18 @@ def validate_request(data):
         type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF for seed in seeds
     ):
         raise ValueError("Provide one to four unsigned 32-bit seeds.")
+    duration = data.get("duration")
+    if duration is not None and (isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 1.0 <= duration <= 10.0):
+        raise ValueError("Duration must be between 1.0 and 10.0 seconds.")
+    steps = data.get("steps")
+    if steps is not None and (type(steps) is not int or not 10 <= steps <= 200):
+        raise ValueError("Steps must be an integer between 10 and 200.")
+    guidance = data.get("guidanceScale")
+    if guidance is not None and (isinstance(guidance, bool) or not isinstance(guidance, (int, float)) or not math.isfinite(guidance) or not 1.0 <= guidance <= 10.0):
+        raise ValueError("Guidance scale must be between 1.0 and 10.0.")
+    negative = data.get("negativePrompt")
+    if negative is not None and (not isinstance(negative, str) or len(negative) > 500):
+        raise ValueError("Negative prompt must be a string up to 500 characters.")
     return prompt, seeds
 
 
@@ -67,6 +79,7 @@ class AudioGenerator:
         if not torch.cuda.is_available():
             raise RuntimeError("A CUDA-enabled PyTorch installation and NVIDIA GPU are required.")
         self.torch, self.steps, self.offload = torch, steps, offload
+        self.device_name = torch.cuda.get_device_name(0)
         provenance_path = model_path / "describe-synth-provenance.json"
         provenance = json.loads(provenance_path.read_text()) if provenance_path.is_file() else {}
         self.model_id = f"{MODEL_ID}@{provenance['revision']}" if provenance.get("model") == MODEL_ID and provenance.get("revision") == MODEL_REVISION else f"{MODEL_ID} (local snapshot; revision unverified)"
@@ -81,23 +94,36 @@ class AudioGenerator:
         else:
             self.pipe.to("cuda")
 
+    def health(self):
+        return {
+            "model": self.model_id,
+            "localOnly": True,
+            "device": self.device_name,
+            "steps": self.steps,
+            "offload": self.offload,
+        }
+
     def generate(self, data):
         prompt, seeds = validate_request(data)
+        duration = float(data.get("duration", 3.0))
+        steps = int(data.get("steps", self.steps))
+        guidance = float(data.get("guidanceScale", 3.5))
+        negative = data.get("negativePrompt") or "Low quality, speech, music accompaniment."
         candidates = []
         # One waveform per call bounds VRAM; browser CLAP ranks the resulting alternatives.
         with self.torch.inference_mode():
             for seed in seeds:
                 result = self.pipe(
-                    prompt=prompt, negative_prompt="Low quality, speech, music accompaniment.",
-                    num_inference_steps=self.steps, audio_length_in_s=3.0,
-                    num_waveforms_per_prompt=1, guidance_scale=3.5,
+                    prompt=prompt, negative_prompt=negative,
+                    num_inference_steps=steps, audio_length_in_s=duration,
+                    num_waveforms_per_prompt=1, guidance_scale=guidance,
                     generator=self.torch.Generator(device="cpu").manual_seed(seed),
                 )
                 pcm = result.audios[0].tolist()
                 if not pcm or any(not math.isfinite(value) for value in pcm):
                     raise RuntimeError("The GPU returned invalid audio.")
                 candidates.append({"pcm": pcm, "sampleRate": int(self.pipe.vocoder.config.sampling_rate), "seed": seed})
-        return {"model": self.model_id, "steps": self.steps, "offload": self.offload, "candidates": candidates}
+        return {"model": self.model_id, "steps": steps, "offload": self.offload, "duration": duration, "candidates": candidates}
 
 
 def make_handler(generator, allowed_origin):
@@ -133,7 +159,10 @@ def make_handler(generator, allowed_origin):
         def do_GET(self):
             if not self.allowed():
                 return self.reply(403, {"error": "Origin is not allowed."})
-            self.reply(200 if self.path == "/health" else 404, {"model": MODEL_ID, "localOnly": True})
+            if self.path == "/health":
+                info = generator.health() if hasattr(generator, "health") else {"model": MODEL_ID, "localOnly": True}
+                return self.reply(200, info)
+            self.reply(404, {"error": "Unknown endpoint."})
 
         def do_POST(self):
             if not self.allowed():

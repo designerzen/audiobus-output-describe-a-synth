@@ -46,9 +46,11 @@ async function pumpSpeech() {
   } finally { speechRunning = false; }
 }
 
-async function generateBrowser(spec, text, seeds) {
+async function generateBrowser(spec, text, seeds, durationSeconds = 3, steps = 8) {
   let session, conditioning;
   const latents = [], candidates = [];
+  const duration = Math.max(1.5, Math.min(8, Number(durationSeconds) || 3));
+  const stepCount = Math.max(4, Math.min(24, Math.round(Number(steps) || 8)));
   try {
     if (!self.navigator.gpu || !await self.navigator.gpu.requestAdapter({ powerPreference: "high-performance" })) {
       throw new Error("Local sound generation needs WebGPU. Use a WebGPU-capable desktop browser.");
@@ -66,12 +68,12 @@ async function generateBrowser(spec, text, seeds) {
     conditioning = await session.run({
       input_ids: new ort.Tensor("int64", tokens.input_ids.data, [1, 64]),
       attention_mask: new ort.Tensor("int64", tokens.attention_mask.data, [1, 64]),
-      seconds_total: new ort.Tensor("float32", Float32Array.of(3), [1]),
+      seconds_total: new ort.Tensor("float32", Float32Array.of(duration), [1]),
     });
     await session.release(); session = undefined;
     update("generating", "Loading the local WebGPU sound model…", 0.15);
     session = await ort.InferenceSession.create(await models.model("models/sound/dit.onnx"), { executionProviders: ["webgpu"] });
-    const schedule = Array.from({ length: 9 }, (_, i) => i === 0 ? 1 : i === 8 ? 0 : 1 / (1 + Math.exp(-(8.2 * (1 - i / 8) - 2))));
+    const schedule = Array.from({ length: stepCount + 1 }, (_, i) => i === 0 ? 1 : i === stepCount ? 0 : 1 / (1 + Math.exp(-(8.2 * (1 - i / stepCount) - 2))));
     for (let candidate = 0; candidate < seeds.length; candidate++) {
       let randomState = seeds[candidate] || 1;
       const random = () => {
@@ -80,8 +82,8 @@ async function generateBrowser(spec, text, seeds) {
       };
       const noise = () => Math.sqrt(-2 * Math.log(random())) * Math.cos(2 * Math.PI * random());
       const x = Float32Array.from({ length: 64 * 256 }, noise);
-      for (let step = 0; step < 8; step++) {
-        update("generating", `Alternative ${candidate + 1} of ${seeds.length}: step ${step + 1} of 8…`, 0.2 + (candidate * 8 + step) / (seeds.length * 8) * 0.5);
+      for (let step = 0; step < stepCount; step++) {
+        update("generating", `Alternative ${candidate + 1} of ${seeds.length}: step ${step + 1} of ${stepCount}…`, 0.2 + (candidate * stepCount + step) / (seeds.length * stepCount) * 0.5);
         const feeds = {
           x: new ort.Tensor("float32", x, [1, 64, 256]),
           t: new ort.Tensor("float32", Float32Array.of(schedule[step]), [1]),
@@ -102,8 +104,10 @@ async function generateBrowser(spec, text, seeds) {
     Object.values(conditioning).forEach(tensor => tensor.dispose()); conditioning = undefined;
     update("generating", "Decoding the sound alternatives locally…", 0.75);
     session = await ort.InferenceSession.create(await models.model("models/sound/dec.onnx"), { executionProviders: ["webgpu"] });
+    // Stable Audio Open Small maps 256 latent frames to ~11.8s (~21.53 frames/sec); decode requested span.
+    const count = Math.min(256, Math.max(33, Math.round(duration * 22)));
     for (let candidate = 0; candidate < seeds.length; candidate++) {
-      const count = 66, z = new Float32Array(64 * count), x = latents[candidate];
+      const z = new Float32Array(64 * count), x = latents[candidate];
       for (let channel = 0; channel < 64; channel++) z.set(x.subarray(channel * 256, channel * 256 + count), channel * count);
       const input = new ort.Tensor("float32", z, [1, 64, count]);
       const decoded = await session.run({ z: input });
@@ -111,7 +115,7 @@ async function generateBrowser(spec, text, seeds) {
         const frames = decoded.audio.dims[2], stereo = decoded.audio.data;
         const mono = Float32Array.from({ length: frames }, (_, i) => (stereo[i] + stereo[frames + i]) * 0.5);
         const patch = preparePatch(mono, 44100, text, seeds[candidate]);
-        patch.generation = { steps: 8, backend: "WebGPU" };
+        patch.generation = { steps: stepCount, backend: "WebGPU", durationSeconds: duration };
         candidates.push(patch);
       } finally { input.dispose(); Object.values(decoded).forEach(tensor => tensor.dispose()); }
     }
@@ -122,11 +126,14 @@ async function generateBrowser(spec, text, seeds) {
   }
 }
 
-async function generateCompanion(url, spec, text, seeds) {
+async function generateCompanion(url, spec, text, seeds, durationSeconds = 3, steps) {
+  const duration = Math.max(1.5, Math.min(10, Number(durationSeconds) || 3));
   update("generating", "Generating alternatives on the local CUDA companion…", 0.15);
+  const body = { prompt: spec.prompt, seeds, duration };
+  if (Number.isInteger(steps) && steps >= 10 && steps <= 200) body.steps = steps;
   const response = await fetch(loopbackEndpoint(url), {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt: spec.prompt, seeds }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(`Local GPU companion failed: ${(await response.text()).slice(0, 250)}`);
   const result = await response.json();
@@ -137,7 +144,7 @@ async function generateCompanion(url, spec, text, seeds) {
     const pcm = resample(Float32Array.from(item.pcm), item.sampleRate, 44100);
     const patch = preparePatch(pcm, 44100, text, seeds[i]);
     patch.model = String(result.model).slice(0, 300);
-    patch.generation = { steps: result.steps, backend: "local CUDA", offload: result.offload };
+    patch.generation = { steps: result.steps, backend: "local CUDA", offload: result.offload, durationSeconds: duration };
     return patch;
   });
 }
@@ -156,7 +163,10 @@ async function prepare(data) {
     update("interpreting", `Sound prompt: ${spec.prompt}`, 0.05, text);
     const count = Math.max(1, Math.min(4, Math.floor(data.candidateCount || 3)));
     const seeds = Array.from({ length: count }, (_, i) => Number.isInteger(data.seeds?.[i]) ? data.seeds[i] >>> 0 : self.crypto.getRandomValues(new Uint32Array(1))[0]);
-    const candidates = data.backendUrl ? await generateCompanion(data.backendUrl, spec, text, seeds) : await generateBrowser(spec, text, seeds);
+    const duration = data.durationSeconds ?? 3;
+    const candidates = data.backendUrl
+      ? await generateCompanion(data.backendUrl, spec, text, seeds, duration, data.steps)
+      : await generateBrowser(spec, text, seeds, duration, data.steps);
     let warning = "";
     if (candidates.length > 1) {
       try {
