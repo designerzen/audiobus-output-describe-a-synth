@@ -149,7 +149,7 @@ describe("full synth engine capabilities", () => {
     expect(output.getAnalyser()).toBeDefined();
   });
 
-  it("renders interactive tabs, waveform, inspiration chips, and companion check in GUI", async () => {
+  it("renders streamlined faceplate, waveform, rotary knobs, tabs, and starter presets in GUI", async () => {
     const audio = fullAudioContext();
     const pipeline: PatchPipeline = { prepare: vi.fn(async () => samplePatch()) };
     const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext, pipeline });
@@ -159,9 +159,11 @@ describe("full synth engine capabilities", () => {
     // First button remains the hold-to-record button for accessibility and compatibility
     expect(gui.querySelector("button")?.classList.contains("synth-hold")).toBe(true);
 
-    const chip = gui.querySelector<HTMLButtonElement>("[data-chip]")!;
-    chip.click();
-    expect(gui.querySelector("textarea")!.value).toBe(chip.dataset.chip);
+    // Settings drawer toggles cleanly via gear button
+    const gear = gui.querySelector<HTMLButtonElement>("[data-gear]")!;
+    expect(gui.querySelector<HTMLElement>("[data-settings-drawer]")!.hidden).toBe(true);
+    gear.click();
+    expect(gui.querySelector<HTMLElement>("[data-settings-drawer]")!.hidden).toBe(false);
 
     await output.describe("warm cello");
     expect(gui.querySelector("canvas.synth-waveform")).not.toBeNull();

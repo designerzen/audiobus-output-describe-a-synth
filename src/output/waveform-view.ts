@@ -11,7 +11,7 @@ export type WaveformState = {
 
 type DragHandle = "trimStart" | "trimEnd" | "loopStart" | "loopEnd";
 
-/** Crisp OLED-styled HTML5 canvas waveform renderer with interactive trim & loop handles. */
+/** Minimalist matte-black OLED waveform renderer with interactive trim & loop handles. */
 export class WaveformView {
   readonly element: HTMLCanvasElement;
   private state: WaveformState = {
@@ -26,8 +26,8 @@ export class WaveformView {
     this.element.className = "synth-waveform";
     this.element.setAttribute("role", "img");
     this.element.setAttribute("aria-label", "Instrument waveform with draggable trim and loop handles");
-    this.element.width = 760;
-    this.element.height = 136;
+    this.element.width = 880;
+    this.element.height = 140;
     this.bindEvents();
   }
 
@@ -59,7 +59,7 @@ export class WaveformView {
       );
     }
     let closest: DragHandle | undefined;
-    let bestDist = 0.045;
+    let bestDist = 0.04;
     for (const item of candidates) {
       const dist = Math.abs(item.pos - normX);
       if (dist < bestDist) { bestDist = dist; closest = item.handle; }
@@ -125,45 +125,36 @@ export class WaveformView {
     const height = this.element.height;
     ctx.clearRect(0, 0, width, height);
 
-    // Deep OLED glass background
-    ctx.fillStyle = "#06080d";
+    // Matte obsidian OLED
+    ctx.fillStyle = "#0b0b0d";
     ctx.fillRect(0, 0, width, height);
 
-    // Subtle telemetry grid
-    ctx.strokeStyle = "rgba(130, 160, 200, 0.07)";
+    // Clean single center hairline
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
     ctx.lineWidth = 1;
-    for (let gx = 1; gx < 8; gx++) {
-      const x = Math.round((gx / 8) * width) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
-    }
-    for (const frac of [0.25, 0.5, 0.75]) {
-      const y = Math.round(height * frac) + 0.5;
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
-    }
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(height / 2) + 0.5);
+    ctx.lineTo(width, Math.round(height / 2) + 0.5);
+    ctx.stroke();
 
     const pcm = this.state.pcm;
     if (!pcm || !pcm.length) return;
     const dur = this.normalizedDuration();
 
-    // Loop highlight band
+    // Subtle loop zone
     if (this.state.showLoop) {
       const lx1 = Math.max(0, Math.min(width, (this.state.loopStart / dur) * width));
       const lx2 = Math.max(lx1, Math.min(width, (this.state.loopEnd / dur) * width));
-      ctx.fillStyle = "rgba(86, 204, 242, 0.11)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.055)";
       ctx.fillRect(lx1, 0, lx2 - lx1, height);
     }
 
-    // Crisp dual-tone waveform bars
+    // Crisp warm-ivory waveform
     const step = Math.max(1, pcm.length / width);
     const mid = height / 2;
-    const amp = height * 0.43;
+    const amp = height * 0.42;
     const tx1 = this.state.trimStart * width;
     const tx2 = this.state.trimEnd * width;
-
-    const grad = ctx.createLinearGradient(0, mid - amp, 0, mid + amp);
-    grad.addColorStop(0, "#7df9d2");
-    grad.addColorStop(0.5, "#38e8b0");
-    grad.addColorStop(1, "#27b89c");
 
     for (let x = 0; x < width; x++) {
       const srcX = this.state.reverse ? width - 1 - x : x;
@@ -176,18 +167,17 @@ export class WaveformView {
         if (v > max) max = v;
       }
       const inTrim = x >= tx1 && x <= tx2;
-      ctx.fillStyle = inTrim ? grad : "#252e3a";
+      ctx.fillStyle = inTrim ? "#ebe9e2" : "#2e2e34";
       const y1 = mid - max * amp;
       const y2 = mid - min * amp;
       ctx.fillRect(x, y1, 1.25, Math.max(1.5, y2 - y1));
     }
 
-    // Dimmed trimmed-out areas
-    ctx.fillStyle = "rgba(4, 6, 10, 0.62)";
+    // Trimmed-out shade
+    ctx.fillStyle = "rgba(9, 9, 11, 0.65)";
     if (tx1 > 0) ctx.fillRect(0, 0, tx1, height);
     if (tx2 < width) ctx.fillRect(tx2, 0, width - tx2, height);
 
-    // Marker flags
     const drawMarker = (x: number, color: string, label: string, top: boolean) => {
       const cx = Math.max(1, Math.min(width - 1, x));
       ctx.strokeStyle = color;
@@ -197,20 +187,20 @@ export class WaveformView {
       ctx.lineTo(cx, height);
       ctx.stroke();
       ctx.fillStyle = color;
-      const tagW = 24, tagH = 14;
+      const tagW = 22, tagH = 13;
       const bx = Math.min(width - tagW, Math.max(0, cx - 1));
       const by = top ? 0 : height - tagH;
       ctx.fillRect(bx, by, tagW, tagH);
-      ctx.fillStyle = "#080b10";
-      ctx.font = "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillText(label, bx + 4, by + 10);
+      ctx.fillStyle = "#0b0b0d";
+      ctx.font = "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(label, bx + 4, by + 9.5);
     };
 
-    drawMarker(tx1, "#f5a623", "IN", true);
-    drawMarker(tx2, "#f5a623", "OUT", true);
+    drawMarker(tx1, "#ff5c28", "IN", true);
+    drawMarker(tx2, "#ff5c28", "OUT", true);
     if (this.state.showLoop) {
-      drawMarker((this.state.loopStart / dur) * width, "#56ccf2", "L1", false);
-      drawMarker((this.state.loopEnd / dur) * width, "#56ccf2", "L2", false);
+      drawMarker((this.state.loopStart / dur) * width, "#a2a8b4", "L1", false);
+      drawMarker((this.state.loopEnd / dur) * width, "#a2a8b4", "L2", false);
     }
   }
 

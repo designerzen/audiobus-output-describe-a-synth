@@ -10,8 +10,7 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "resolveJsonModule": true,
-    "isolatedModules": true,
-    "jsx": "react-jsx"
+    "isolatedModules": true
   },
   "include": ["src", "vite.config.ts", "vite.output.config.ts"],
   "exclude": ["node_modules", "dist"]

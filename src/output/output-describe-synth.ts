@@ -5,8 +5,6 @@ import { restorePatch, savePatch } from "./patch-storage.js";
 import { GUI_STYLES } from "./gui-styles.js";
 import {
   DEFAULT_SHAPING,
-  INSPIRATION_PROMPTS,
-  SURPRISE_PROMPTS,
   createDriveCurve,
   createReverbImpulse,
   decodeAudioFileToMonoPcm,
@@ -151,10 +149,11 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
   private generationSteps = 8;
   private customSeed = "";
   private directSampleMode = false;
+  private settingsOpen = false;
   private companionUrl: string;
   private useCompanion = false;
   private companionStatus = "";
-  private activeTab: "all" | "env" | "filter" | "fx" | "bank" = "all";
+  private activeTab: "main" | "pitch" | "fx" | "bank" = "main";
   private bankEntries: BankEntry[] = [];
   private previewSource?: AudioBufferSourceNode;
   private previewGain?: GainNode;
@@ -168,9 +167,9 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
   private waveform?: WaveformView;
   private knobs?: { syncAll: () => void };
   private controls?: {
-    hold: HTMLButtonElement; cancel: HTMLButtonElement; generate: HTMLButtonElement; surprise: HTMLButtonElement;
-    directSample: HTMLInputElement;
-    prompt: HTMLTextAreaElement; status: HTMLParagraphElement; patch: HTMLParagraphElement;
+    hold: HTMLButtonElement; holdLabel: HTMLElement; cancel: HTMLButtonElement; generate: HTMLButtonElement;
+    gear: HTMLButtonElement; settingsDrawer: HTMLElement; directSample: HTMLInputElement;
+    prompt: HTMLTextAreaElement; statusWrap: HTMLElement; status: HTMLParagraphElement; patch: HTMLParagraphElement;
     progress: HTMLProgressElement; export: HTMLButtonElement; exportWav: HTMLButtonElement; saveBank: HTMLButtonElement;
     file: HTMLInputElement; moreVariations: HTMLButtonElement;
     original: HTMLButtonElement; playable: HTMLButtonElement; stop: HTMLButtonElement;
@@ -179,9 +178,8 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     seedInput: HTMLInputElement; backend: HTMLSelectElement; companion: HTMLInputElement;
     checkCompanion: HTMLButtonElement; companionStatus: HTMLElement;
     playback: HTMLSelectElement; previewNote: HTMLInputElement;
-    holdLabel: HTMLElement; holdHint: HTMLElement; badge: HTMLElement; settingsSummary: HTMLElement;
-    empty: HTMLElement; instrument: HTMLElement; patchMeta: HTMLElement; pitchPill: HTMLElement;
-    adsrPath: SVGPathElement; rackGrid: HTMLElement;
+    empty: HTMLElement; instrument: HTMLElement; consoleWrap: HTMLElement; pitchPill: HTMLElement;
+    adsrPath: SVGPathElement;
     attack: HTMLInputElement; attackVal: HTMLOutputElement;
     decay: HTMLInputElement; decayVal: HTMLOutputElement;
     sustainSlider: HTMLInputElement; sustainVal: HTMLOutputElement;
@@ -209,7 +207,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     tabPanels: NodeListOf<HTMLElement>;
     resetShaping: HTMLButtonElement;
   };
-  state: PipelineUpdate = { stage: "idle", message: "Hold mic to describe a sound, type a prompt, or load a starter preset." };
+  state: PipelineUpdate = { stage: "idle", message: "Hold mic to describe a sound or type a prompt." };
 
   constructor(options: DescribeSynthOptions) {
     super();
@@ -234,11 +232,11 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       state: stage => {
         if (stage === "idle") { this.speech?.cancel(); this.speech = undefined; }
         const recMsg = this.directSampleMode
-          ? "Recording raw audio sample… release to build your instrument."
-          : "Listening and transcribing… release to finish your description.";
+          ? "Sampling audio… release to finish."
+          : "Listening… release to generate.";
         this.setState({
           stage,
-          message: stage === "recording" ? recMsg : stage === "requesting-microphone" ? "Waiting for microphone permission. Keep holding to record." : "Hold to describe a sound.",
+          message: stage === "recording" ? recMsg : stage === "requesting-microphone" ? "Allow microphone access while holding." : "Hold to describe a sound.",
         });
       },
       segment: blob => { void this.acceptRecording(blob); },
@@ -411,13 +409,13 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
   private async acceptRecording(blob: Blob): Promise<void> {
     const revision = ++this.revision;
     if (this.directSampleMode) {
-      this.setState({ stage: "preparing", message: "Analyzing your recorded sample…" });
+      this.setState({ stage: "preparing", message: "Analyzing sample…" });
       try {
-        await this.importAudioBlob(blob, "Direct mic sample");
+        await this.importAudioBlob(blob, "Mic sample");
       } catch (error) { if (revision === this.revision) this.fail(error); }
       return;
     }
-    this.setState({ stage: "transcribing", message: "Preparing your recorded description…" });
+    this.setState({ stage: "transcribing", message: "Transcribing…" });
     try {
       const audio = await recordedBlobToMonoPcm(blob);
       if (revision !== this.revision || this.destroyed || !this.connected) return;
@@ -434,7 +432,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     } catch (error) { if (revision === this.revision) this.fail(error); }
   }
 
-  async importAudioBlob(blob: Blob, label = "Imported audio sample"): Promise<void> {
+  async importAudioBlob(blob: Blob, label = "Imported sample"): Promise<void> {
     if (this.destroyed || !this.connected) return;
     this.cancelPreparation();
     this.setState({ stage: "preparing", message: `Preparing ${label}…`, progress: 0.4 });
@@ -446,7 +444,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     this.installPatch(prepared);
     this.candidates = [prepared];
     this.refreshAlternatives();
-    this.setState({ stage: "ready", message: `Sample "${label}" ready to play.`, progress: 1 });
+    this.setState({ stage: "ready", message: `Ready.`, progress: 1 });
   }
 
   exportWav(): ArrayBuffer | undefined {
@@ -486,7 +484,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     this.request?.abort();
     this.request = controller;
     let alternatives: PreparedPatch[] = [], rankingWarning = "";
-    this.setState({ stage: input.audio ? "transcribing" : "generating", message: "Preparing your instrument locally…", progress: 0 });
+    this.setState({ stage: input.audio ? "transcribing" : "generating", message: "Generating sound locally…", progress: 0 });
     try {
       const parsedSeed = this.customSeed.trim() ? Number(this.customSeed.trim()) : NaN;
       const seeds = Number.isInteger(parsedSeed) && parsedSeed >= 0 && parsedSeed <= 0xFFFFFFFF
@@ -512,7 +510,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       this.installPatch(patch);
       this.candidates = merged;
       this.refreshAlternatives();
-      if (rankingWarning) this.setState({ stage: "ready", message: `Instrument ready.${rankingWarning}`, progress: 1 });
+      if (rankingWarning) this.setState({ stage: "ready", message: `Ready.${rankingWarning}`, progress: 1 });
     } catch (error) {
       if (revision === this.revision && !controller.signal.aborted) this.fail(error);
     } finally { if (this.request === controller) this.request = undefined; }
@@ -553,7 +551,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     this.options.patch = saved;
     if (this.controls) this.controls.prompt.value = checked.description;
     if (!options?.silentState) {
-      this.setState({ stage: "ready", message: "Instrument ready. Play notes.", progress: 1 });
+      this.setState({ stage: "ready", message: "Instrument ready.", progress: 1 });
     } else {
       this.render();
     }
@@ -566,7 +564,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     select.replaceChildren();
     this.candidates.forEach((candidate, index) => {
       const option = document.createElement("option"); option.value = String(index);
-      const score = candidate.similarity !== undefined ? ` · CLAP ${candidate.similarity.toFixed(2)}` : "";
+      const score = candidate.similarity !== undefined ? ` · ${candidate.similarity.toFixed(2)}` : "";
       option.textContent = `Var ${index + 1}${index === 0 && candidate.similarity !== undefined ? " ★" : ""}${score}`;
       option.selected = candidate.seed === this.patch?.seed;
       select.append(option);
@@ -706,7 +704,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     this.recorder.cancel();
     this.request?.abort();
     this.request = undefined;
-    this.setState({ stage: this.patch ? "ready" : "idle", message: this.patch ? "Preparation cancelled. Your current instrument is ready." : "Cancelled. Hold to describe a sound." });
+    this.setState({ stage: this.patch ? "ready" : "idle", message: this.patch ? "Cancelled." : "Cancelled." });
   }
 
   noteOn(number: number, velocity = 127): void { this.sendCommand({ type: "noteOn", number, velocity, channel: 1 }); }
@@ -1012,7 +1010,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     list.replaceChildren();
     if (!this.bankEntries.length) {
       const empty = document.createElement("small");
-      empty.textContent = "No saved patches yet. Click “Save” in the transport bar to store any instrument locally.";
+      empty.textContent = "No saved patches yet.";
       list.append(empty);
       return;
     }
@@ -1024,7 +1022,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       title.textContent = entry.name;
       const meta = document.createElement("small");
       const infoNote = frequencyToNoteInfo(entry.patch.rootFrequency);
-      meta.textContent = `${entry.patch.mode === "sample" ? infoNote.name : "Texture"} · ${entry.patch.spec.oneShot ? "One-shot" : "Sustained"}`;
+      meta.textContent = `${entry.patch.mode === "sample" ? infoNote.name : "Texture"} · ${entry.patch.spec.oneShot ? "1-Shot" : "Loop"}`;
       info.append(title, meta);
       const btns = document.createElement("div");
       btns.className = "synth-bank-btns";
@@ -1061,10 +1059,10 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     const r = Math.min(1, this.patch.spec.release / 3.0);
     const x1 = 6 + a * 58;
     const x2 = x1 + d * 68;
-    const ySus = 30 - s.sustain * 24;
+    const ySus = 29 - s.sustain * 23;
     const x3 = Math.max(x2 + 24, 178 - r * 54);
     const x4 = Math.min(234, x3 + 8 + r * 52);
-    this.controls.adsrPath.setAttribute("d", `M 6 30 L ${x1.toFixed(1)} 5 L ${x2.toFixed(1)} ${ySus.toFixed(1)} L ${x3.toFixed(1)} ${ySus.toFixed(1)} L ${x4.toFixed(1)} 30`);
+    this.controls.adsrPath.setAttribute("d", `M 6 29 L ${x1.toFixed(1)} 5 L ${x2.toFixed(1)} ${ySus.toFixed(1)} L ${x3.toFixed(1)} ${ySus.toFixed(1)} L ${x4.toFixed(1)} 29`);
   }
 
   async createGui(): Promise<HTMLElement> {
@@ -1072,194 +1070,146 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     const panel = document.createElement("section");
     panel.className = "describe-synth-panel nodrag nopan nowheel";
     panel.setAttribute("aria-label", "Describe a Synth");
-    const chipsHtml = INSPIRATION_PROMPTS.map(p => `<button type="button" class="synth-chip" data-chip="${p.replace(/"/g, "&quot;")}">${p}</button>`).join("");
     const starterHtml = STARTER_PRESETS.map(p => `<button type="button" class="synth-starter-btn" data-starter="${p.id}">${p.label}</button>`).join("");
 
     // NOTE: .synth-hold remains the FIRST <button> element in DOM order for keyboard accessibility and plugin tests.
     panel.innerHTML = `<style>${GUI_STYLES}</style>
-    <div class="synth-topline">
-      <div class="synth-brand-row"><span class="synth-eyebrow">Describe-A-Synth</span><span class="synth-subtag">WebGPU · DSP</span></div>
-      <span class="synth-badge" data-badge>Ready</span>
+    <div class="synth-command">
+      <button type="button" class="synth-hold" aria-pressed="false" aria-label="Hold to describe">
+        <span class="synth-mic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M6 11v1a6 6 0 0 0 12 0v-1M12 18v3M9 21h6"/></svg></span>
+        <span data-hold-label>Hold to describe</span>
+      </button>
+
+      <form class="synth-form">
+        <textarea maxlength="1500" aria-label="Describe an instrument or sound" placeholder="Describe any sound…"></textarea>
+        <button class="synth-generate" type="submit">Generate</button>
+      </form>
+
+      <button type="button" class="synth-gear" data-gear aria-expanded="false" aria-label="Generation settings" title="Generation settings">⚙</button>
     </div>
 
-    <div class="synth-top-deck">
-      <div class="synth-voice">
-        <button type="button" class="synth-hold" aria-pressed="false" aria-label="Hold to describe a sound">
-          <span class="synth-mic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M6 11v1a6 6 0 0 0 12 0v-1M12 18v3M9 21h6"/></svg></span>
-          <span><strong data-hold-label>Hold to describe</strong><small data-hold-hint>Voice → local AI synth</small></span>
-          <span class="synth-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
-        </button>
-        <div class="synth-mic-mode">
-          <label><input type="checkbox" data-direct-sample> Direct mic sample (instant)</label>
-          <span>Space/Enter</span>
-        </div>
-      </div>
-
-      <div class="synth-prompt-deck">
-        <form class="synth-form">
-          <textarea maxlength="1500" aria-label="Describe an instrument or sound" placeholder="Describe any instrument or sound… e.g. warm wooden cello, crystal bell, deep sci-fi bass"></textarea>
-          <div class="synth-form-btns">
-            <button class="synth-generate" type="submit">Generate ↗</button>
-            <button type="button" class="synth-surprise" data-surprise>Surprise</button>
-          </div>
-        </form>
-        <div class="synth-chips" aria-label="Quick sound ideas">${chipsHtml}</div>
-      </div>
+    <div class="synth-status-wrap" data-status-wrap hidden>
+      <div class="synth-status-row"><p role="status" aria-live="polite" data-status></p><button type="button" class="synth-cancel" data-cancel hidden>Cancel</button></div>
+      <progress max="1" aria-label="Sound preparation progress" hidden></progress>
     </div>
 
-    <div class="synth-meta-strip">
-      <div class="synth-status-wrap">
-        <div class="synth-status-row"><p role="status" aria-live="polite" data-status></p><button type="button" class="synth-cancel" data-cancel hidden>Cancel</button></div>
-        <progress max="1" aria-label="Sound preparation progress" hidden></progress>
+    <div class="synth-settings-drawer" data-settings-drawer hidden>
+      <label class="synth-check-row"><input type="checkbox" data-direct-sample> Record mic directly as a sample (instant, bypasses AI)</label>
+      <div class="synth-field-grid-4">
+        <label>Variations<select data-count><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
+        <label>Duration<select data-duration><option value="1.5">1.5 s</option><option value="3">3 s</option><option value="5">5 s</option><option value="8">8 s</option></select></label>
+        <label>Steps<select data-steps><option value="8">8</option><option value="12">12</option><option value="16">16</option></select></label>
+        <label>Seed<input data-seed type="text" inputmode="numeric" placeholder="Random"></label>
       </div>
-      <details class="synth-settings">
-        <summary><span>Engine &amp; Generation Settings</span><span class="synth-settings-hint" data-settings-summary></span></summary>
-        <div class="synth-settings-body">
-          <div class="synth-field-grid-3">
-            <label>Variations<select data-count><option value="1">1 · quickest</option><option value="2">2 · compare</option><option value="3">3 · balanced</option><option value="4">4 · widest</option></select></label>
-            <label>Duration<select data-duration><option value="1.5">1.5 s · percussive</option><option value="3">3 s · standard</option><option value="5">5 s · sustained</option><option value="8">8 s · evolving</option></select></label>
-            <label>Quality (steps)<select data-steps><option value="8">8 · fast default</option><option value="12">12 · refined</option><option value="16">16 · high detail</option></select></label>
-          </div>
-          <div class="synth-field-grid">
-            <label>Generator<select data-backend><option value="browser">On-device browser GPU</option><option value="companion">Local CUDA companion · AudioLDM2</option></select></label>
-            <label>Optional seed<input data-seed type="text" inputmode="numeric" placeholder="Random (or enter integer)"></label>
-          </div>
-          <label data-companion-label hidden>Companion address
-            <div class="synth-companion-row"><input data-companion type="url" value="http://127.0.0.1:8794/"><button type="button" data-check-companion>Check</button></div>
-            <small data-companion-status>Experimental AudioLDM2 checkpoint · noncommercial CC-BY-NC-SA-4.0 license.</small>
-          </label>
-        </div>
-      </details>
+      <div class="synth-field-grid">
+        <label>Engine<select data-backend><option value="browser">Browser WebGPU</option><option value="companion">Local CUDA (AudioLDM2)</option></select></label>
+        <label data-companion-label hidden>Companion URL
+          <div class="synth-companion-row"><input data-companion type="url" value="http://127.0.0.1:8794/"><button type="button" data-check-companion>Check</button></div>
+          <small data-companion-status></small>
+        </label>
+      </div>
     </div>
 
     <div class="synth-oled">
       <div class="synth-empty" data-empty>
-        <strong>Instant Factory Starters — or describe any sound above</strong>
-        <p>Load a zero-download starter synth right now to test the engine, knobs, FX, and keyboard — or hold mic / import any WAV/MP3.</p>
+        <strong>Describe a sound above, or load a starter</strong>
         <div class="synth-starter-row">${starterHtml}</div>
       </div>
 
-      <div class="synth-instrument" data-instrument hidden>
+      <div data-instrument hidden>
         <div class="synth-oled-hud">
-          <div><p class="synth-patch-name" data-patch></p><p class="synth-patch-meta" data-patch-meta></p></div>
-          <div class="synth-hud-right">
-            <span class="synth-trim-pill" data-trim-info></span>
+          <div class="synth-oled-title">
+            <p class="synth-patch-name" data-patch></p>
             <span class="synth-pitch-pill" data-pitch-pill>C4 · 261.6 Hz</span>
           </div>
-        </div>
-        <div class="synth-waveform-box" data-waveform-host>
-          <div class="synth-waveform-legend">
-            <span>Drag <strong>IN / OUT</strong> to slice · Drag <em>L1 / L2</em> in Sustain mode for crossfade loop</span>
-            <span>Drag knobs up/down · Double-click to reset</span>
+          <div class="synth-oled-actions">
+            <select data-alternatives aria-label="Sound alternatives" hidden></select>
+            <button type="button" data-more-variations title="Generate more variations" hidden>+ Var</button>
+            <select data-playback aria-label="Playback mode">
+              <option value="natural">1-Shot</option>
+              <option value="sustain">Loop</option>
+              <option value="reverse">Reverse</option>
+              <option value="reverse-sustain">Rev Loop</option>
+            </select>
+            <button type="button" class="synth-play-btn" data-playable title="Preview playable instrument">▶ Play</button>
+            <button type="button" data-original title="Preview original unshaped sound">Orig</button>
+            <button type="button" data-stop disabled title="Stop preview">■</button>
           </div>
         </div>
+        <div data-waveform-host></div>
       </div>
     </div>
 
-    <div class="synth-instrument" data-instrument-controls hidden>
-      <div class="synth-transport">
-        <div class="synth-var-group">
-          <select data-alternatives aria-label="Sound alternatives"></select>
-          <button type="button" data-more-variations title="Generate additional variations">+ More</button>
+    <div class="synth-console" data-console hidden>
+      <div class="synth-tabs-row">
+        <div class="synth-tabs" role="tablist" aria-label="Synth controls">
+          <button type="button" class="synth-tab" role="tab" data-tab="main" aria-selected="true">Main</button>
+          <button type="button" class="synth-tab" role="tab" data-tab="pitch" aria-selected="false">Pitch &amp; Env</button>
+          <button type="button" class="synth-tab" role="tab" data-tab="fx" aria-selected="false">Filter &amp; FX</button>
+          <button type="button" class="synth-tab" role="tab" data-tab="bank" aria-selected="false">Library</button>
         </div>
-        <select class="synth-mode-select" data-playback aria-label="Playback mode">
-          <option value="natural">1-Shot · natural ending</option>
-          <option value="sustain">Sustain · crossfade loop</option>
-          <option value="reverse">Reverse · 1-shot</option>
-          <option value="reverse-sustain">Reverse · sustained loop</option>
-        </select>
-        <div class="synth-actions">
-          <button type="button" class="synth-primary" data-playable>▶ Playable</button>
-          <button type="button" data-original>Original</button>
-          <button type="button" data-stop disabled>■ Stop</button>
-          <button type="button" data-save-bank>Save</button>
+        <button type="button" class="synth-tab-reset" data-reset-shaping>Reset</button>
+      </div>
+
+      <div class="synth-tab-panel" data-tab-panel="main">
+        <div class="synth-knob-strip">
+          ${knobHtml({ name: "Attack", dataAttr: "data-attack", valAttr: "data-attack-val", min: 0, max: 1.5, step: 0.005, value: 0.008, display: "8ms", accent: "mint" })}
+          ${knobHtml({ name: "Release", dataAttr: "data-release", valAttr: "data-release-val", min: 0.01, max: 3.5, step: 0.01, value: 0.3, display: "300ms", accent: "mint" })}
+          ${knobHtml({ name: "Cutoff", dataAttr: "data-filter-cutoff", valAttr: "data-filter-cutoff-val", min: 0, max: 1, step: 0.005, value: 0.93, display: "14k", accent: "mint" })}
+          ${knobHtml({ name: "Resonance", dataAttr: "data-filter-res", valAttr: "data-filter-res-val", min: 0.5, max: 16, step: 0.25, value: 1, display: "1.0", accent: "mint" })}
+          ${knobHtml({ name: "Drive", dataAttr: "data-drive", valAttr: "data-drive-val", min: 0, max: 1, step: 0.02, value: 0, display: "0%", accent: "amber" })}
+          ${knobHtml({ name: "Reverb", dataAttr: "data-reverb-mix", valAttr: "data-reverb-mix-val", min: 0, max: 0.9, step: 0.02, value: 0, display: "0%", accent: "amber" })}
         </div>
       </div>
 
-      <div class="synth-rack">
-        <div class="synth-tabs" role="tablist" aria-label="Synth modules">
-          <button type="button" class="synth-tab" role="tab" data-tab="all" aria-selected="true">All Modules</button>
-          <button type="button" class="synth-tab" role="tab" data-tab="env" aria-selected="false">Env &amp; Pitch</button>
-          <button type="button" class="synth-tab" role="tab" data-tab="filter" aria-selected="false">Filter</button>
-          <button type="button" class="synth-tab" role="tab" data-tab="fx" aria-selected="false">FX Rack</button>
-          <button type="button" class="synth-tab" role="tab" data-tab="bank" aria-selected="false">Bank</button>
-          <button type="button" class="synth-tab-reset" data-reset-shaping title="Reset all shaping controls">Reset</button>
+      <div class="synth-tab-panel" data-tab-panel="pitch" hidden>
+        <svg class="synth-adsr-preview" viewBox="0 0 240 34" preserveAspectRatio="none" aria-hidden="true"><path data-adsr-path d="M 6 29 L 12 5 L 40 5 L 160 5 L 200 29" fill="none" stroke="#ff5c28" stroke-width="2" stroke-linejoin="round"/></svg>
+        <div class="synth-knob-strip">
+          ${knobHtml({ name: "Decay", dataAttr: "data-decay", valAttr: "data-decay-val", min: 0.01, max: 2.5, step: 0.01, value: 0.25, display: "250ms" })}
+          ${knobHtml({ name: "Sustain", dataAttr: "data-sustain", valAttr: "data-sustain-val", min: 0, max: 1, step: 0.02, value: 1, display: "100%" })}
+          ${knobHtml({ name: "Resonator", dataAttr: "data-emphasis", valAttr: "data-emphasis-value", min: 0, max: 1, step: 0.05, value: 0, display: "0%", accent: "amber" })}
+          ${knobHtml({ name: "Transpose", dataAttr: "data-transpose", valAttr: "data-transpose-val", min: -24, max: 24, step: 1, value: 0, display: "0st", bipolar: true })}
+          ${knobHtml({ name: "Fine", dataAttr: "data-detune", valAttr: "data-detune-val", min: -100, max: 100, step: 1, value: 0, display: "0ct", bipolar: true })}
+          ${knobHtml({ name: "Glide", dataAttr: "data-glide", valAttr: "data-glide-val", min: 0, max: 0.5, step: 0.005, value: 0.06, display: "60ms" })}
         </div>
-
-        <div class="synth-rack-grid" data-rack-grid data-all="true">
-          <div class="synth-tab-panel" data-tab-panel="env">
-            <div class="synth-mod-head mod-mint"><span><i></i>Envelope &amp; Pitch</span><span>ADSR · Glide</span></div>
-            <svg class="synth-adsr-preview" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true"><path data-adsr-path d="M 6 30 L 12 5 L 40 5 L 160 5 L 200 30" fill="none" stroke="#38e8b0" stroke-width="2" stroke-linejoin="round"/></svg>
-            <div class="synth-knob-row">
-              ${knobHtml({ name: "Attack", dataAttr: "data-attack", valAttr: "data-attack-val", min: 0, max: 1.5, step: 0.005, value: 0.008, display: "8ms", accent: "mint" })}
-              ${knobHtml({ name: "Decay", dataAttr: "data-decay", valAttr: "data-decay-val", min: 0.01, max: 2.5, step: 0.01, value: 0.25, display: "250ms", accent: "mint" })}
-              ${knobHtml({ name: "Sustain", dataAttr: "data-sustain", valAttr: "data-sustain-val", min: 0, max: 1, step: 0.02, value: 1, display: "100%", accent: "mint" })}
-              ${knobHtml({ name: "Release", dataAttr: "data-release", valAttr: "data-release-val", min: 0.01, max: 3.5, step: 0.01, value: 0.3, display: "300ms", accent: "mint" })}
-            </div>
-            <div class="synth-knob-row">
-              ${knobHtml({ name: "Resonator", dataAttr: "data-emphasis", valAttr: "data-emphasis-value", min: 0, max: 1, step: 0.05, value: 0, display: "0%", accent: "amber" })}
-              ${knobHtml({ name: "Transp", dataAttr: "data-transpose", valAttr: "data-transpose-val", min: -24, max: 24, step: 1, value: 0, display: "0st", accent: "mint", bipolar: true })}
-              ${knobHtml({ name: "Fine", dataAttr: "data-detune", valAttr: "data-detune-val", min: -100, max: 100, step: 1, value: 0, display: "0ct", accent: "mint", bipolar: true })}
-              ${knobHtml({ name: "Glide", dataAttr: "data-glide", valAttr: "data-glide-val", min: 0, max: 0.5, step: 0.005, value: 0.06, display: "60ms", accent: "mint" })}
-            </div>
-            <div class="synth-inline-selects">
-              <select data-play-mode aria-label="Play mode"><option value="poly">Poly · 16v</option><option value="mono">Mono</option><option value="legato">Legato</option></select>
-              <select data-unison aria-label="Unison voices"><option value="1">1× Voice</option><option value="2">2× Unison</option><option value="3">3× Chorus</option></select>
-            </div>
-          </div>
-
-          <div class="synth-tab-panel" data-tab-panel="filter">
-            <div class="synth-mod-head mod-cyan"><span><i></i>Filter &amp; Modulation</span><span>SVF · LFO</span></div>
-            <div class="synth-inline-selects">
-              <select data-filter-type aria-label="Filter type"><option value="off">Filter: Off</option><option value="lowpass">Low-pass</option><option value="bandpass">Band-pass</option><option value="highpass">High-pass</option></select>
-              <select data-bend-range aria-label="Pitch bend range"><option value="2">Bend ±2 st</option><option value="7">Bend ±7 st</option><option value="12">Bend ±12 st</option></select>
-            </div>
-            <div class="synth-knob-row">
-              ${knobHtml({ name: "Cutoff", dataAttr: "data-filter-cutoff", valAttr: "data-filter-cutoff-val", min: 0, max: 1, step: 0.005, value: 0.93, display: "14k", accent: "cyan" })}
-              ${knobHtml({ name: "Res Q", dataAttr: "data-filter-res", valAttr: "data-filter-res-val", min: 0.5, max: 16, step: 0.25, value: 1, display: "1.0", accent: "cyan" })}
-              ${knobHtml({ name: "Env Mod", dataAttr: "data-filter-env", valAttr: "data-filter-env-val", min: -1, max: 1, step: 0.05, value: 0, display: "0%", accent: "cyan", bipolar: true })}
-              ${knobHtml({ name: "Velocity", dataAttr: "data-vel-sens", valAttr: "data-vel-sens-val", min: 0, max: 1, step: 0.05, value: 0.85, display: "85%", accent: "cyan" })}
-            </div>
-            <div class="synth-knob-row-3">
-              ${knobHtml({ name: "Vib Depth", dataAttr: "data-vibrato-depth", valAttr: "data-vibrato-depth-val", min: 0, max: 60, step: 1, value: 0, display: "0ct", accent: "cyan" })}
-              ${knobHtml({ name: "Vib Rate", dataAttr: "data-vibrato-rate", valAttr: "data-vibrato-rate-val", min: 0.5, max: 12, step: 0.1, value: 5.5, display: "5.5Hz", accent: "cyan" })}
-              ${knobHtml({ name: "Uni Det", dataAttr: "data-unison-detune", valAttr: "data-unison-detune-val", min: 0, max: 50, step: 1, value: 12, display: "12ct", accent: "cyan" })}
-            </div>
-          </div>
-
-          <div class="synth-tab-panel" data-tab-panel="fx">
-            <div class="synth-mod-head mod-amber"><span><i></i>Master FX &amp; Output</span><span>Drive · Echo · Space</span></div>
-            <div class="synth-knob-row">
-              ${knobHtml({ name: "Drive", dataAttr: "data-drive", valAttr: "data-drive-val", min: 0, max: 1, step: 0.02, value: 0, display: "0%", accent: "amber" })}
-              ${knobHtml({ name: "Delay", dataAttr: "data-delay-mix", valAttr: "data-delay-mix-val", min: 0, max: 0.85, step: 0.02, value: 0, display: "0%", accent: "amber" })}
-              ${knobHtml({ name: "Dly Time", dataAttr: "data-delay-time", valAttr: "data-delay-time-val", min: 0.05, max: 0.95, step: 0.01, value: 0.28, display: "280ms", accent: "amber" })}
-              ${knobHtml({ name: "Feedback", dataAttr: "data-delay-fb", valAttr: "data-delay-fb-val", min: 0, max: 0.82, step: 0.02, value: 0.35, display: "35%", accent: "amber" })}
-            </div>
-            <div class="synth-knob-row-3">
-              ${knobHtml({ name: "Reverb", dataAttr: "data-reverb-mix", valAttr: "data-reverb-mix-val", min: 0, max: 0.9, step: 0.02, value: 0, display: "0%", accent: "amber" })}
-              ${knobHtml({ name: "Room", dataAttr: "data-reverb-size", valAttr: "data-reverb-size-val", min: 0.4, max: 3.8, step: 0.1, value: 1.8, display: "1.8s", accent: "amber" })}
-              ${knobHtml({ name: "Level", dataAttr: "data-volume", valAttr: "data-volume-val", min: 0.1, max: 1.4, step: 0.02, value: 0.75, display: "75%", accent: "mint" })}
-            </div>
-          </div>
-
-          <div class="synth-tab-panel" data-tab-panel="bank" hidden>
-            <div class="synth-mod-head mod-mint"><span><i></i>Saved Patch Bank &amp; Factory Starters</span><span>Local IndexedDB</span></div>
-            <div class="synth-starter-row">${starterHtml}</div>
-            <div class="synth-bank-list" data-bank-list></div>
-          </div>
+        <div class="synth-sub-selects">
+          <label>Play mode<select data-play-mode><option value="poly">Polyphonic (16)</option><option value="mono">Mono</option><option value="legato">Legato glide</option></select></label>
+          <label>Unison<select data-unison><option value="1">1× Single</option><option value="2">2× Stereo</option><option value="3">3× Chorus</option></select></label>
+          <label>Pitch bend<select data-bend-range><option value="2">±2 semitones</option><option value="7">±7 semitones</option><option value="12">±12 semitones</option></select></label>
         </div>
       </div>
-    </div>
 
-    <div class="synth-library">
-      <label class="synth-import">Import JSON / Audio<input class="synth-file" type="file" accept="application/json,.json,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm"></label>
-      <button type="button" data-export>Export JSON</button>
-      <button type="button" data-export-wav>Export WAV</button>
-      <span class="synth-privacy">100% On-Device · Zero Cloud</span>
-      <details class="synth-details-disclosure"><summary>Diagnostics &amp; Preview Note</summary><div class="synth-details-body">
-        <label class="synth-preview-note">Preview MIDI note<input data-preview-note type="number" min="0" max="127" value="60"></label>
-        <p data-details></p>
-      </div></details>
+      <div class="synth-tab-panel" data-tab-panel="fx" hidden>
+        <div class="synth-knob-grid-5">
+          ${knobHtml({ name: "Env Mod", dataAttr: "data-filter-env", valAttr: "data-filter-env-val", min: -1, max: 1, step: 0.05, value: 0, display: "0%", bipolar: true })}
+          ${knobHtml({ name: "Velocity", dataAttr: "data-vel-sens", valAttr: "data-vel-sens-val", min: 0, max: 1, step: 0.05, value: 0.85, display: "85%" })}
+          ${knobHtml({ name: "Vib Depth", dataAttr: "data-vibrato-depth", valAttr: "data-vibrato-depth-val", min: 0, max: 60, step: 1, value: 0, display: "0ct" })}
+          ${knobHtml({ name: "Vib Rate", dataAttr: "data-vibrato-rate", valAttr: "data-vibrato-rate-val", min: 0.5, max: 12, step: 0.1, value: 5.5, display: "5.5Hz" })}
+          ${knobHtml({ name: "Uni Det", dataAttr: "data-unison-detune", valAttr: "data-unison-detune-val", min: 0, max: 50, step: 1, value: 12, display: "12ct" })}
+          ${knobHtml({ name: "Delay", dataAttr: "data-delay-mix", valAttr: "data-delay-mix-val", min: 0, max: 0.85, step: 0.02, value: 0, display: "0%", accent: "amber" })}
+          ${knobHtml({ name: "Dly Time", dataAttr: "data-delay-time", valAttr: "data-delay-time-val", min: 0.05, max: 0.95, step: 0.01, value: 0.28, display: "280ms", accent: "amber" })}
+          ${knobHtml({ name: "Feedback", dataAttr: "data-delay-fb", valAttr: "data-delay-fb-val", min: 0, max: 0.82, step: 0.02, value: 0.35, display: "35%", accent: "amber" })}
+          ${knobHtml({ name: "Room", dataAttr: "data-reverb-size", valAttr: "data-reverb-size-val", min: 0.4, max: 3.8, step: 0.1, value: 1.8, display: "1.8s", accent: "amber" })}
+          ${knobHtml({ name: "Level", dataAttr: "data-volume", valAttr: "data-volume-val", min: 0.1, max: 1.4, step: 0.02, value: 0.75, display: "75%" })}
+        </div>
+        <div class="synth-field-grid">
+          <label>Filter mode<select data-filter-type><option value="off">Off</option><option value="lowpass">Low-pass</option><option value="bandpass">Band-pass</option><option value="highpass">High-pass</option></select></label>
+        </div>
+      </div>
+
+      <div class="synth-tab-panel" data-tab-panel="bank" hidden>
+        <div class="synth-io-row">
+          <button type="button" data-save-bank>Save to bank</button>
+          <label class="synth-import">Import JSON / Audio<input class="synth-file" type="file" accept="application/json,.json,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm"></label>
+          <button type="button" data-export>Export JSON</button>
+          <button type="button" data-export-wav>Export WAV</button>
+        </div>
+        <div class="synth-bank-list" data-bank-list></div>
+        <div class="synth-details-box">
+          <label class="synth-preview-note">Preview MIDI note<input data-preview-note type="number" min="0" max="127" value="60"></label>
+          <p data-details></p>
+        </div>
+      </div>
     </div>`;
 
     const hold = panel.querySelector<HTMLButtonElement>(".synth-hold")!;
@@ -1275,17 +1225,20 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
         this.setLoopPoints(update.loopStart, update.loopEnd);
       }
     });
-    waveformHost.prepend(this.waveform.element);
+    waveformHost.append(this.waveform.element);
 
     const events = this.guiEvents = new AbortController();
     this.knobs = enhanceRotaryKnobs(panel, events.signal);
 
     this.controls = {
-      hold, prompt, cancel: panel.querySelector("[data-cancel]")!, export: panel.querySelector("[data-export]")!,
+      hold, holdLabel: panel.querySelector("[data-hold-label]")!, prompt,
+      cancel: panel.querySelector("[data-cancel]")!, export: panel.querySelector("[data-export]")!,
       exportWav: panel.querySelector("[data-export-wav]")!, saveBank: panel.querySelector("[data-save-bank]")!,
-      directSample: panel.querySelector("[data-direct-sample]")!, surprise: panel.querySelector("[data-surprise]")!,
+      gear: panel.querySelector("[data-gear]")!, settingsDrawer: panel.querySelector("[data-settings-drawer]")!,
+      directSample: panel.querySelector("[data-direct-sample]")!,
       moreVariations: panel.querySelector("[data-more-variations]")!,
-      generate: panel.querySelector("button[type=submit]")!, status: panel.querySelector("[data-status]")!,
+      generate: panel.querySelector("button[type=submit]")!,
+      statusWrap: panel.querySelector("[data-status-wrap]")!, status: panel.querySelector("[data-status]")!,
       patch: panel.querySelector("[data-patch]")!, progress: panel.querySelector("progress")!, file: panel.querySelector("input[type=file]")!,
       original: panel.querySelector("[data-original]")!, playable: panel.querySelector("[data-playable]")!, stop: panel.querySelector("[data-stop]")!,
       alternatives: panel.querySelector("[data-alternatives]")!, emphasis: panel.querySelector("[data-emphasis]")!, emphasisValue: panel.querySelector("[data-emphasis-value]")!,
@@ -1294,12 +1247,10 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       seedInput: panel.querySelector("[data-seed]")!, backend: panel.querySelector("[data-backend]")!,
       companion: panel.querySelector("[data-companion]")!, checkCompanion: panel.querySelector("[data-check-companion]")!,
       companionStatus: panel.querySelector("[data-companion-status]")!, playback: panel.querySelector("[data-playback]")!,
-      previewNote: panel.querySelector("[data-preview-note]")!, holdLabel: panel.querySelector("[data-hold-label]")!,
-      holdHint: panel.querySelector("[data-hold-hint]")!, badge: panel.querySelector("[data-badge]")!,
-      settingsSummary: panel.querySelector("[data-settings-summary]")!, empty: panel.querySelector("[data-empty]")!,
-      instrument: panel.querySelector("[data-instrument]")!, patchMeta: panel.querySelector("[data-patch-meta]")!,
+      previewNote: panel.querySelector("[data-preview-note]")!,
+      empty: panel.querySelector("[data-empty]")!, instrument: panel.querySelector("[data-instrument]")!,
+      consoleWrap: panel.querySelector("[data-console]")!,
       pitchPill: panel.querySelector("[data-pitch-pill]")!, adsrPath: panel.querySelector("[data-adsr-path]")!,
-      rackGrid: panel.querySelector("[data-rack-grid]")!,
       attack: panel.querySelector("[data-attack]")!, attackVal: panel.querySelector("[data-attack-val]")!,
       decay: panel.querySelector("[data-decay]")!, decayVal: panel.querySelector("[data-decay-val]")!,
       sustainSlider: panel.querySelector("[data-sustain]")!, sustainVal: panel.querySelector("[data-sustain-val]")!,
@@ -1346,7 +1297,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       if (!this.directSampleMode) {
         this.speech = this.pipeline.startSpeech?.(text => {
           if (this.controls) this.controls.prompt.value = text;
-          if (this.state.stage === "recording") this.setState({ stage: "recording", message: text ? `Listening… ${text}` : "Listening and transcribing…" });
+          if (this.state.stage === "recording") this.setState({ stage: "recording", message: text ? `Listening… ${text}` : "Listening…" });
         });
       }
       void this.recorder.press();
@@ -1375,27 +1326,16 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     listen(window, EVENTS.blur, () => { if (key !== undefined || pointer !== undefined) release(); });
     listen(document, EVENTS.visibility, () => { if (document.hidden && (key !== undefined || pointer !== undefined)) release(); });
 
+    listen(c.gear, EVENTS.click, () => { this.settingsOpen = !this.settingsOpen; this.render(); });
     listen(c.directSample, EVENTS.change, () => { this.directSampleMode = c.directSample.checked; this.render(); });
     listen(panel.querySelector("form")!, EVENTS.submit, event => { event.preventDefault(); void this.describe(prompt.value).catch(error => this.fail(error)); });
     listen(prompt, "input", () => this.render());
-    listen(c.surprise, EVENTS.click, () => {
-      const pick = SURPRISE_PROMPTS[Math.floor(Math.random() * SURPRISE_PROMPTS.length)];
-      prompt.value = pick;
-      this.render();
-      prompt.focus();
-    });
-    panel.querySelectorAll<HTMLButtonElement>("[data-chip]").forEach(chip => {
-      listen(chip, EVENTS.click, () => {
-        prompt.value = chip.dataset.chip ?? "";
-        this.render();
-        prompt.focus();
-      });
+    listen(prompt, EVENTS.keyDown, event => {
+      const e = event as KeyboardEvent;
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void this.describe(prompt.value).catch(error => this.fail(error)); }
     });
     panel.querySelectorAll<HTMLButtonElement>("[data-starter]").forEach(btn => {
-      listen(btn, EVENTS.click, () => {
-        const id = btn.dataset.starter as StarterPresetId;
-        this.loadStarterPreset(id);
-      });
+      listen(btn, EVENTS.click, () => this.loadStarterPreset(btn.dataset.starter as StarterPresetId));
     });
 
     listen(c.cancel, EVENTS.click, () => this.cancelPreparation());
@@ -1419,12 +1359,9 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       catch (error) { c.companion.value = this.companionUrl; this.fail(error); }
     });
     listen(c.checkCompanion, EVENTS.click, () => {
-      this.companionStatus = "Checking local companion…";
+      this.companionStatus = "Checking…";
       this.render();
-      void this.checkCompanion().then(res => {
-        this.companionStatus = res.message;
-        this.render();
-      });
+      void this.checkCompanion().then(res => { this.companionStatus = res.message; this.render(); });
     });
     listen(c.alternatives, EVENTS.change, () => {
       const candidate = this.candidates[Number(c.alternatives.value)];
@@ -1444,10 +1381,9 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       }, { silentState: true });
     });
 
-    // Tabs
     c.tabs.forEach(tab => {
       listen(tab, EVENTS.click, () => {
-        this.activeTab = (tab.dataset.tab as "all" | "env" | "filter" | "fx" | "bank") ?? "all";
+        this.activeTab = (tab.dataset.tab as "main" | "pitch" | "fx" | "bank") ?? "main";
         if (this.activeTab === "bank") void this.refreshBank();
         this.render();
       });
@@ -1469,11 +1405,19 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     listen(c.vibratoRate, "input", () => this.setShaping({ vibratoRate: Number(c.vibratoRate.value) }));
     listen(c.bendRange, EVENTS.change, () => this.setShaping({ pitchBendRange: Number(c.bendRange.value) }));
 
-    // Filter bindings
+    // Filter bindings (auto-engage lowpass if user dials Cutoff down while Filter is Off)
     const sliderToHz = (v: number) => Math.round(60 * ((20000 / 60) ** Math.max(0, Math.min(1, v))));
     listen(c.filterType, EVENTS.change, () => this.setShaping({ filterType: c.filterType.value as FilterType }));
-    listen(c.filterCutoff, "input", () => this.setShaping({ filterCutoff: sliderToHz(Number(c.filterCutoff.value)) }));
-    listen(c.filterResonance, "input", () => this.setShaping({ filterResonance: Number(c.filterResonance.value) }));
+    listen(c.filterCutoff, "input", () => {
+      const hz = sliderToHz(Number(c.filterCutoff.value));
+      const autoType = this.shaping.filterType === "off" && hz < 18000 ? { filterType: "lowpass" as FilterType } : {};
+      this.setShaping({ ...autoType, filterCutoff: hz });
+    });
+    listen(c.filterResonance, "input", () => {
+      const q = Number(c.filterResonance.value);
+      const autoType = this.shaping.filterType === "off" && q > 1.2 ? { filterType: "lowpass" as FilterType } : {};
+      this.setShaping({ ...autoType, filterResonance: q });
+    });
     listen(c.filterEnv, "input", () => this.setShaping({ filterEnvAmount: Number(c.filterEnv.value) }));
     listen(c.velSens, "input", () => this.setShaping({ velocitySensitivity: Number(c.velSens.value) }));
 
@@ -1490,12 +1434,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     // Bank & Export / Import
     listen(c.saveBank, EVENTS.click, () => {
       if (!this.options.patch || !this.patch) return;
-      void this.bank.save(this.patch.description, this.options.patch).then(() => {
-        this.activeTab = "bank";
-        return this.refreshBank();
-      }).then(() => {
-        this.setState({ stage: "ready", message: `Saved "${this.patch?.description.slice(0, 48)}" to your local bank.` });
-      });
+      void this.bank.save(this.patch.description, this.options.patch).then(() => this.refreshBank());
     });
     listen(c.export, EVENTS.click, () => {
       if (!this.options.patch) return;
@@ -1546,31 +1485,31 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     const s = this.shaping;
     const recording = ["recording", "requesting-microphone"].includes(this.state.stage);
     if (this.gui) this.gui.dataset.stage = this.state.stage;
-    const labels: Record<string, string> = { idle: "Ready", recording: this.directSampleMode ? "Sampling" : "Listening", "requesting-microphone": "Mic access", transcribing: "Transcribing", interpreting: "Interpreting", generating: "Generating", matching: "Matching", preparing: "Preparing", ready: "Active", error: "Error" };
-    c.badge.textContent = !this.connected ? "Offline" : labels[this.state.stage] ?? "Working";
     c.hold.disabled = this.busy || !this.connected || this.destroyed;
     c.hold.setAttribute("aria-pressed", String(recording));
     const awaitingMicrophone = this.state.stage === "requesting-microphone";
     c.holdLabel.textContent = awaitingMicrophone
-      ? "Keep holding…"
+      ? "Allow mic…"
       : recording
-        ? (this.directSampleMode ? "Sampling… release" : "Listening… release")
-        : (this.directSampleMode ? "Hold to sample mic" : "Hold to describe");
-    c.holdHint.textContent = awaitingMicrophone
-      ? "Allow mic permission"
-      : recording
-        ? "Speak or make sound"
-        : (this.directSampleMode ? "Instant local sampler" : "Voice → local AI synth");
+        ? (this.directSampleMode ? "Sampling…" : "Listening…")
+        : (this.directSampleMode ? "Hold to sample" : "Hold to describe");
     c.hold.setAttribute("aria-label", c.holdLabel.textContent);
+
+    // Only display status bar when actively busy, recording, or reporting an error
+    const showStatus = this.busy || recording || this.state.stage === "error";
+    c.statusWrap.hidden = !showStatus;
     c.status.textContent = this.state.message;
     c.progress.hidden = !this.busy;
     if (this.state.progress === undefined) c.progress.removeAttribute("value"); else c.progress.value = this.state.progress;
-    c.generate.disabled = this.busy || recording || !this.connected || !c.prompt.value.trim();
-    c.surprise.disabled = this.busy || recording;
-    c.directSample.disabled = this.busy || recording;
-    c.prompt.disabled = this.busy || recording;
     c.cancel.disabled = !this.busy && !recording;
     c.cancel.hidden = !this.busy && !recording;
+
+    c.gear.setAttribute("aria-expanded", String(this.settingsOpen));
+    c.settingsDrawer.hidden = !this.settingsOpen;
+
+    c.generate.disabled = this.busy || recording || !this.connected || !c.prompt.value.trim();
+    c.directSample.disabled = this.busy || recording;
+    c.prompt.disabled = this.busy || recording;
     c.export.disabled = !this.patch;
     c.exportWav.disabled = !this.patch;
     c.saveBank.disabled = !this.patch;
@@ -1583,26 +1522,20 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     c.stop.disabled = !this.previewSource;
     c.empty.hidden = !!this.patch;
     c.instrument.hidden = !this.patch;
-    const controlsWrap = this.gui?.querySelector<HTMLElement>("[data-instrument-controls]");
-    if (controlsWrap) controlsWrap.hidden = !this.patch;
-    c.settingsSummary.textContent = `${this.candidateCount} var · ${this.durationSeconds}s · ${this.useCompanion ? "CUDA" : `${this.generationSteps} steps`}`;
+    c.consoleWrap.hidden = !this.patch;
+    const hasMulti = this.candidates.length > 1;
+    c.alternatives.hidden = !hasMulti;
+    c.moreVariations.hidden = !this.patch || this.patch.model === "factory-starter-synth";
     if (this.companionStatus) c.companionStatus.textContent = this.companionStatus;
 
-    // Tabs visibility ("all" shows env, filter, fx simultaneously in a 3-column hardware rack!)
-    const showAll = this.activeTab === "all";
-    c.rackGrid.dataset.all = String(showAll);
     c.tabs.forEach(tab => tab.setAttribute("aria-selected", String(tab.dataset.tab === this.activeTab)));
-    c.tabPanels.forEach(p => {
-      const name = p.dataset.tabPanel;
-      p.hidden = showAll ? name === "bank" : name !== this.activeTab;
-    });
+    c.tabPanels.forEach(p => { p.hidden = p.dataset.tabPanel !== this.activeTab; });
 
     if (this.patch) {
       const noteInfo = frequencyToNoteInfo(this.patch.rootFrequency);
-      const centsStr = noteInfo.cents ? ` ${noteInfo.cents > 0 ? "+" : ""}${noteInfo.cents}ct` : "";
       c.pitchPill.textContent = this.patch.mode === "sample"
-        ? `${noteInfo.name}${centsStr} · ${this.patch.rootFrequency.toFixed(1)} Hz`
-        : `TEXTURE · REF ${noteInfo.name}`;
+        ? `${noteInfo.name} · ${this.patch.rootFrequency.toFixed(0)} Hz`
+        : `Texture · ${noteInfo.name}`;
       c.emphasis.value = String(this.patch.pitchEmphasis ?? 0);
       c.emphasisValue.textContent = `${Math.round((this.patch.pitchEmphasis ?? 0) * 100)}%`;
       c.playback.value = s.reverse
@@ -1661,12 +1594,6 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
 
       this.updateAdsrSvg();
 
-      const dur = this.patch.pcm.length / this.patch.sampleRate;
-      const trimInfo = this.gui?.querySelector("[data-trim-info]");
-      if (trimInfo) {
-        const activeDur = dur * (s.trimEnd - s.trimStart);
-        trimInfo.textContent = `${activeDur.toFixed(2)}s / ${dur.toFixed(2)}s`;
-      }
       this.waveform?.setState({
         pcm: this.patch.pcm,
         sampleRate: this.patch.sampleRate,
@@ -1678,13 +1605,11 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
         reverse: s.reverse,
       });
 
-      c.details.textContent = `Description: ${this.patch.description}\nPrompt: ${this.patch.spec.prompt}\nModel: ${this.patch.model}\nSeed: ${this.patch.seed}${this.patch.generation ? ` · ${this.patch.generation.backend} (${this.patch.generation.steps} steps)` : ""}\n${this.patch.similarity === undefined ? "Unranked" : `CLAP similarity: ${this.patch.similarity.toFixed(3)}`}`;
+      c.details.textContent = `Prompt: ${this.patch.spec.prompt}\nModel: ${this.patch.model}\nSeed: ${this.patch.seed}${this.patch.similarity !== undefined ? `\nCLAP: ${this.patch.similarity.toFixed(3)}` : ""}`;
       c.patch.textContent = this.patch.description;
-      c.patchMeta.textContent = `${this.patch.spec.oneShot ? "1-SHOT" : "LOOP"}${s.reverse ? " · REV" : ""} · ${s.playMode.toUpperCase()}${s.unison > 1 ? ` · ${s.unison}× UNI` : ""}${this.patch.generation ? ` · ${this.patch.generation.backend}` : ""}`;
     } else {
-      c.details.textContent = "Description, generation prompt, seed, and CLAP ranking appear here.";
+      c.details.textContent = "";
       c.patch.textContent = "";
-      c.patchMeta.textContent = "";
     }
     this.knobs?.syncAll();
   }
