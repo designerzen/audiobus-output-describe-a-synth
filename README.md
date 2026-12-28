@@ -10,7 +10,7 @@ Descriptions are open-ended: a cello, breaking glass, ocean waves, a machine, an
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm setup:models
+pnpm setup:models  # optional for starter presets and imported audio
 pnpm dev
 ```
 
@@ -24,7 +24,14 @@ Open the localhost URL printed by Vite, normally **http://127.0.0.1:5173/**. Use
 
 The GUI offers 1–4 variations (default 3), natural-ending or sustained playback, and a sound-identity/pitch-emphasis slider. Details show the transcript, actual generation prompt, model, seed and matching score. Preview-original plays the retained generator audio at its original speed; preview-playable uses the chosen MIDI note and current resonance/loop settings, releasing after four seconds. Both previews are level-normalized for comparison.
 
-The interface follows **Describe → Shape → Play**. Generation settings and sound diagnostics are disclosed when needed; the empty state explains the next action, and the demo keyboard becomes available once an instrument is ready. Focus indicators, held-note feedback, responsive controls and reduced-motion support are included.
+### Playing and editing
+
+The standalone page starts with Warm Cello or your last saved instrument. All four starter presets, imported audio, and the keyboard work without model downloads.
+
+- Drag across keys to slide between notes. Use **Z** and **X** to shift octaves. **Escape** or **Panic** stops notes, previews and the demo.
+- Choose an arp pattern to reveal tempo, rate, octave span, gate length and latch. MIDI input follows the same controls and retains note velocity. Each MIDI channel runs its own pattern.
+- Drag **IN** and **OUT** to trim the sample. In sustained playback, drag **L1** and **L2** to set the loop. Reverse playback mirrors the markers.
+- Use **Undo** and **Redo** for up to 64 edits on the current instrument. The standalone shortcuts are **Ctrl/Cmd+Z**, **Ctrl/Cmd+Shift+Z** and **Ctrl/Cmd+Y**. Rapid adjustments to the same control share a step. Loading another instrument clears history.
 
 Typed descriptions use the same generation/preparation path. The test page saves its active patch in browser local storage; exported files are the portable backup. The native Output saves the patch in the host's workspace options.
 

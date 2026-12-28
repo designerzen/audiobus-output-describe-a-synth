@@ -1,7 +1,7 @@
 import { recordedBlobToMonoPcm } from "../lib/audio.js";
 import { HoldRecorder } from "./hold-recorder.js";
 import { LocalPipeline } from "./pipeline-client.js";
-import { restorePatch, savePatch } from "./patch-storage.js";
+import { restorePatch, savePatch, validateShaping } from "./patch-storage.js";
 import { GUI_STYLES } from "./gui-styles.js";
 import {
   DEFAULT_SHAPING,
@@ -164,6 +164,10 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
   private revision = 0;
   private gui?: HTMLElement;
   private guiEvents?: AbortController;
+  private undoStack: PreparedPatch[] = [];
+  private redoStack: PreparedPatch[] = [];
+  private lastEdit?: { key: string; time: number };
+  private driveAmount = 0;
   private waveform?: WaveformView;
   private knobs?: { syncAll: () => void };
   private controls?: {
@@ -205,6 +209,8 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     bankList: HTMLElement;
     tabs: NodeListOf<HTMLButtonElement>;
     tabPanels: NodeListOf<HTMLElement>;
+    undo: HTMLButtonElement;
+    redo: HTMLButtonElement;
     resetShaping: HTMLButtonElement;
   };
   state: PipelineUpdate = { stage: "idle", message: "Hold mic to describe a sound or type a prompt." };
@@ -377,7 +383,10 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     }
     if (!this.fx) return;
     const now = this.context.currentTime;
-    this.fx.shaper.curve = createDriveCurve(s.drive);
+    if (this.driveAmount !== s.drive) {
+      this.fx.shaper.curve = createDriveCurve(s.drive);
+      this.driveAmount = s.drive;
+    }
     this.fx.delayNode.delayTime.setTargetAtTime(s.delayTime, now, 0.02);
     this.fx.delayFeedback.gain.setTargetAtTime(s.delayFeedback, now, 0.02);
     this.fx.delaySend.gain.setTargetAtTime(s.delayMix, now, 0.02);
@@ -541,20 +550,20 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     this.playableLoopEnd = built.loopEnd;
   }
 
-  private installPatch(patch: PreparedPatch, options?: { silentState?: boolean }): void {
+  private installPatch(patch: PreparedPatch): void {
     const saved = savePatch(patch);
     const checked = restorePatch(saved);
     this.rebuildBuffer(checked);
+    this.releaseForModeChange(this.shaping, resolveShaping(checked.shaping));
     this.patch = checked;
     this.syncFxNodes();
     this.stopPreview();
     this.options.patch = saved;
     if (this.controls) this.controls.prompt.value = checked.description;
-    if (!options?.silentState) {
-      this.setState({ stage: "ready", message: "Instrument ready.", progress: 1 });
-    } else {
-      this.render();
-    }
+    this.undoStack = [];
+    this.redoStack = [];
+    this.lastEdit = undefined;
+    this.setState({ stage: "ready", message: "Instrument ready.", progress: 1 });
     this.dispatchEvent(new Event(EVENT_CONFIGURATION_CHANGED));
   }
 
@@ -575,42 +584,93 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
   setPitchEmphasis(amount: number): void {
     if (!this.patch) return;
     if (!Number.isFinite(amount) || amount < 0 || amount > 1) throw new Error("Pitch emphasis must be between zero and one.");
-    this.installPatch({ ...this.patch, pitchEmphasis: amount }, { silentState: true });
+    this.editPatch({ ...this.patch, pitchEmphasis: amount }, "emphasis");
   }
 
   setShaping(partial: Partial<SynthShaping>): void {
     if (!this.patch) return;
-    const prev = resolveShaping(this.patch.shaping);
-    const nextShaping: Partial<SynthShaping> = { ...(this.patch.shaping ?? {}), ...partial };
-    const next = resolveShaping(nextShaping);
-    const needsBufferRebuild =
-      prev.trimStart !== next.trimStart ||
-      prev.trimEnd !== next.trimEnd ||
-      prev.reverse !== next.reverse ||
-      prev.crossfadeLoop !== next.crossfadeLoop;
-    const updated: PreparedPatch = { ...this.patch, shaping: nextShaping };
-    const saved = savePatch(updated);
-    const checked = restorePatch(saved);
-    this.patch = checked;
-    this.options.patch = saved;
-    if (needsBufferRebuild) this.rebuildBuffer(checked);
+    const shaping = { ...this.patch.shaping, ...partial };
+    validateShaping(shaping);
+    this.editPatch({ ...this.patch, shaping }, Object.keys(partial).sort().join(","));
+  }
+
+  get canUndo(): boolean { return this.undoStack.length > 0; }
+  get canRedo(): boolean { return this.redoStack.length > 0; }
+
+  undo(): void { this.moveHistory(this.undoStack, this.redoStack); }
+  redo(): void { this.moveHistory(this.redoStack, this.undoStack); }
+
+  private moveHistory(from: PreparedPatch[], to: PreparedPatch[]): void {
+    if (!this.patch || !from.length) return;
+    const previous = this.patch;
+    this.editPatch(from[from.length - 1]);
+    from.pop();
+    to.push(previous);
+    this.lastEdit = undefined;
+    this.finishEdit();
+  }
+
+  private releaseForModeChange(before: SynthShaping, after: SynthShaping): void {
+    // Poly and mono use different voice keys, so old notes cannot receive their note-off.
+    if ((before.playMode === "poly") === (after.playMode === "poly")) return;
+    this.monoStack.clear();
+    this.lastMonoNote.clear();
+    for (const voice of this.voices.values()) this.release(voice, 0.01);
+  }
+
+  // Edits share immutable sample data. Only a new instrument needs a PCM round trip.
+  private editPatch(updated: PreparedPatch, key?: string): void {
+    const previous = this.patch;
+    const saved = this.options.patch;
+    if (!previous || !saved) return;
+    const prev = resolveShaping(previous.shaping);
+    const next = resolveShaping(updated.shaping);
+    if (prev.trimStart !== next.trimStart || prev.trimEnd !== next.trimEnd ||
+        prev.reverse !== next.reverse || prev.crossfadeLoop !== next.crossfadeLoop ||
+        previous.pitchEmphasis !== updated.pitchEmphasis || previous.loopStart !== updated.loopStart ||
+        previous.loopEnd !== updated.loopEnd || previous.spec.oneShot !== updated.spec.oneShot) {
+      this.rebuildBuffer(updated);
+      this.stopPreview();
+    }
+    if (key !== undefined) {
+      const time = performance.now();
+      if (!this.lastEdit || this.lastEdit.key !== key || time - this.lastEdit.time > 450) {
+        this.undoStack.push(previous);
+        if (this.undoStack.length > 64) this.undoStack.shift();
+      }
+      this.lastEdit = { key, time };
+      this.redoStack.length = 0;
+    }
+    const { pcm: _pcm, originalPcm: _original, ...metadata } = updated;
+    this.releaseForModeChange(prev, next);
+    this.patch = updated;
+    this.options.patch = { ...metadata, pcm16: saved.pcm16,
+      ...(saved.originalPcm16 ? { originalPcm16: saved.originalPcm16 } : {}) };
     this.syncFxNodes();
+    const tuningChanged = prev.transpose !== next.transpose || prev.detune !== next.detune ||
+      prev.unisonDetune !== next.unisonDetune;
+    const filterChanged = prev.filterType !== next.filterType || prev.filterCutoff !== next.filterCutoff ||
+      prev.filterResonance !== next.filterResonance || prev.velocitySensitivity !== next.velocitySensitivity;
     const now = this.context.currentTime;
     for (const voice of this.voices.values()) {
       const chMidi = this.getChannelMidi(voice.channel);
       const bendCents = this.bends.get(voice.channel) ?? 0;
       const transposeCents = (next.transpose - voice.baseTranspose) * 100 + (next.detune - voice.baseDetune);
-      voice.sources.forEach((src, i) => {
+      if (tuningChanged) voice.sources.forEach((src, i) => {
         const uniOffset = this.unisonDetuneOffset(i, voice.sources.length, next.unisonDetune);
         src.detune.setValueAtTime(bendCents + transposeCents + uniOffset, now);
       });
-      if (voice.filter && next.filterType !== "off") {
+      if (filterChanged && voice.filter && next.filterType !== "off") {
         voice.filter.type = next.filterType;
         const modCutoff = this.computeCutoff(next.filterCutoff, chMidi.cutoffOffset, chMidi.aftertouch, voice.velocity, next.velocitySensitivity);
         voice.filter.frequency.setTargetAtTime(modCutoff, now, 0.02);
         voice.filter.Q.setTargetAtTime(Math.min(18, next.filterResonance + chMidi.resonanceOffset * 12), now, 0.02);
       }
     }
+    if (key !== undefined) this.finishEdit();
+  }
+
+  private finishEdit(): void {
     this.render();
     this.dispatchEvent(new Event(EVENT_CONFIGURATION_CHANGED));
   }
@@ -618,22 +678,19 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
   resetShaping(): void {
     if (!this.patch) return;
     const { shaping: _old, ...rest } = this.patch;
-    this.installPatch({ ...rest, pitchEmphasis: 0 }, { silentState: true });
+    this.editPatch({ ...rest, pitchEmphasis: 0 }, "reset");
   }
 
   setEnvelope(attack: number, release: number): void {
     if (!this.patch) return;
+    if (!Number.isFinite(attack) || !Number.isFinite(release)) throw new Error("Invalid envelope.");
     const clampedAttack = Math.max(0, Math.min(2, attack));
     const clampedRelease = Math.max(0.005, Math.min(5, release));
     const updated: PreparedPatch = {
       ...this.patch,
       spec: { ...this.patch.spec, attack: clampedAttack, release: clampedRelease },
     };
-    const saved = savePatch(updated);
-    this.patch = restorePatch(saved);
-    this.options.patch = saved;
-    this.render();
-    this.dispatchEvent(new Event(EVENT_CONFIGURATION_CHANGED));
+    this.editPatch(updated, clampedAttack !== this.patch.spec.attack ? "attack" : "release");
   }
 
   private setLoopPoints(loopStart: number, loopEnd: number): void {
@@ -641,7 +698,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     const duration = this.patch.pcm.length / this.patch.sampleRate;
     const ls = Math.max(0, Math.min(duration - 0.03, loopStart));
     const le = Math.max(ls + 0.02, Math.min(duration, loopEnd));
-    this.installPatch({ ...this.patch, loopStart: ls, loopEnd: le }, { silentState: true });
+    this.editPatch({ ...this.patch, loopStart: ls, loopEnd: le }, "loop");
   }
 
   stopPreview(): void {
@@ -771,8 +828,8 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
         for (const voice of this.voices.values()) if (voice.channel === channel) this.release(voice, 0.01);
       } else if (command.number === 121) {
         this.channelMidi.set(channel, defaultChannelMidi());
-        this.bends.set(channel, 0);
-        this.sustain.delete(channel);
+        this.sendCommand({ type: "pitchBend", number: 0, channel, value: 8192 });
+        this.sendCommand({ type: "controlChange", number: 64, channel, value: 0 });
         this.syncFxNodes();
       }
       return;
@@ -978,6 +1035,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     this.sustain.clear();
     this.bends.clear();
     this.monoStack.clear();
+    this.lastMonoNote.clear();
     for (const voice of this.tails) {
       voice.released = false;
       this.release(voice, 0.005);
@@ -1148,7 +1206,11 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
           <button type="button" class="synth-tab" role="tab" data-tab="fx" aria-selected="false">Filter &amp; FX</button>
           <button type="button" class="synth-tab" role="tab" data-tab="bank" aria-selected="false">Library</button>
         </div>
-        <button type="button" class="synth-tab-reset" data-reset-shaping>Reset</button>
+        <div>
+          <button type="button" class="synth-tab-reset" data-undo>Undo</button>
+          <button type="button" class="synth-tab-reset" data-redo>Redo</button>
+          <button type="button" class="synth-tab-reset" data-reset-shaping>Reset</button>
+        </div>
       </div>
 
       <div class="synth-tab-panel" data-tab-panel="main">
@@ -1216,6 +1278,16 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     const prompt = panel.querySelector("textarea")!;
     const waveformHost = panel.querySelector<HTMLElement>("[data-waveform-host]")!;
     this.waveform = new WaveformView(update => {
+      if (!this.patch) return;
+      if (this.shaping.reverse) {
+        const duration = this.patch.pcm.length / this.patch.sampleRate;
+        if (update.trimStart !== undefined && update.trimEnd !== undefined) {
+          this.setShaping({ trimStart: 1 - update.trimEnd, trimEnd: 1 - update.trimStart });
+        } else if (update.loopStart !== undefined && update.loopEnd !== undefined) {
+          this.setLoopPoints(duration - update.loopEnd, duration - update.loopStart);
+        }
+        return;
+      }
       if (update.trimStart !== undefined || update.trimEnd !== undefined) {
         this.setShaping({
           ...(update.trimStart !== undefined ? { trimStart: update.trimStart } : {}),
@@ -1276,6 +1348,8 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       bankList: panel.querySelector("[data-bank-list]")!,
       tabs: panel.querySelectorAll("[data-tab]"),
       tabPanels: panel.querySelectorAll("[data-tab-panel]"),
+      undo: panel.querySelector("[data-undo]")!,
+      redo: panel.querySelector("[data-redo]")!,
       resetShaping: panel.querySelector("[data-reset-shaping]")!,
     };
     const c = this.controls;
@@ -1374,11 +1448,11 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
       const mode = c.playback.value;
       const oneShot = mode === "natural" || mode === "reverse";
       const reverse = mode === "reverse" || mode === "reverse-sustain";
-      this.installPatch({
+      this.editPatch({
         ...this.patch,
         spec: { ...this.patch.spec, oneShot },
         shaping: { ...(this.patch.shaping ?? {}), reverse },
-      }, { silentState: true });
+      }, "playback");
     });
 
     c.tabs.forEach(tab => {
@@ -1388,6 +1462,8 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
         this.render();
       });
     });
+    listen(c.undo, EVENTS.click, () => this.undo());
+    listen(c.redo, EVENTS.click, () => this.redo());
     listen(c.resetShaping, EVENTS.click, () => this.resetShaping());
 
     // Envelope & Pitch bindings
@@ -1485,6 +1561,8 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     const s = this.shaping;
     const recording = ["recording", "requesting-microphone"].includes(this.state.stage);
     if (this.gui) this.gui.dataset.stage = this.state.stage;
+    c.undo.disabled = !this.canUndo;
+    c.redo.disabled = !this.canRedo;
     c.hold.disabled = this.busy || !this.connected || this.destroyed;
     c.hold.setAttribute("aria-pressed", String(recording));
     const awaitingMicrophone = this.state.stage === "requesting-microphone";
@@ -1594,13 +1672,14 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
 
       this.updateAdsrSvg();
 
+      const duration = this.patch.pcm.length / this.patch.sampleRate;
       this.waveform?.setState({
         pcm: this.patch.pcm,
         sampleRate: this.patch.sampleRate,
-        trimStart: s.trimStart,
-        trimEnd: s.trimEnd,
-        loopStart: this.patch.loopStart,
-        loopEnd: this.patch.loopEnd,
+        trimStart: s.reverse ? 1 - s.trimEnd : s.trimStart,
+        trimEnd: s.reverse ? 1 - s.trimStart : s.trimEnd,
+        loopStart: s.reverse ? duration - this.patch.loopEnd : this.patch.loopStart,
+        loopEnd: s.reverse ? duration - this.patch.loopStart : this.patch.loopEnd,
         showLoop: !this.patch.spec.oneShot,
         reverse: s.reverse,
       });
@@ -1630,6 +1709,7 @@ export default class OutputDescribeSynth extends EventTarget implements IAudioOu
     void this.disconnect();
     void this.destroyGui();
     this.destroyed = true;
+    this.undoStack = []; this.redoStack = [];
     this.buffer = undefined; this.playablePcm = undefined; this.patch = undefined;
   }
 }

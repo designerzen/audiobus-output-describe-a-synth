@@ -17,6 +17,7 @@ export class WaveformView {
   private state: WaveformState = {
     sampleRate: 44100, trimStart: 0, trimEnd: 1, loopStart: 0.25, loopEnd: 0.75, showLoop: false, reverse: false,
   };
+  private resize?: ResizeObserver;
   private drag?: DragHandle;
   private activePointer?: number;
   private events = new AbortController();
@@ -29,9 +30,14 @@ export class WaveformView {
     this.element.width = 880;
     this.element.height = 140;
     this.bindEvents();
+    if (typeof ResizeObserver !== "undefined") {
+      this.resize = new ResizeObserver(() => this.draw());
+      this.resize.observe(this.element);
+    }
   }
 
   setState(next: WaveformState): void {
+    if ((Object.keys(next) as (keyof WaveformState)[]).every(key => this.state[key] === next[key])) return;
     this.state = next;
     this.draw();
   }
@@ -121,8 +127,12 @@ export class WaveformView {
   draw(): void {
     const ctx = this.element.getContext?.("2d");
     if (!ctx) return;
-    const width = this.element.width;
-    const height = this.element.height;
+    const width = this.element.clientWidth || 880;
+    const height = this.element.clientHeight || 140;
+    const scale = Math.min(3, globalThis.devicePixelRatio || 1);
+    if (this.element.width !== Math.round(width * scale)) this.element.width = Math.round(width * scale);
+    if (this.element.height !== Math.round(height * scale)) this.element.height = Math.round(height * scale);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
     // Matte obsidian OLED
@@ -192,7 +202,7 @@ export class WaveformView {
       const by = top ? 0 : height - tagH;
       ctx.fillRect(bx, by, tagW, tagH);
       ctx.fillStyle = "#0b0b0d";
-      ctx.font = "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillText(label, bx + 4, by + 9.5);
     };
 
@@ -205,6 +215,7 @@ export class WaveformView {
   }
 
   destroy(): void {
+    this.resize?.disconnect();
     this.events.abort();
   }
 }

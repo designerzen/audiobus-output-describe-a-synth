@@ -7,7 +7,7 @@ function inRange(value: unknown, min: number, max: number): boolean {
   return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= min && value <= max);
 }
 
-function validateShaping(shaping: unknown): Partial<SynthShaping> | undefined {
+export function validateShaping(shaping: unknown): Partial<SynthShaping> | undefined {
   if (shaping === undefined) return undefined;
   if (!shaping || typeof shaping !== "object" || Array.isArray(shaping)) {
     throw new Error("Invalid instrument shaping settings.");

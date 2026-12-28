@@ -62,7 +62,8 @@ class CompanionTests(unittest.TestCase):
             bad = urllib.request.Request(url, body, {"Content-Type": "application/json", "Origin": "https://unrelated.test"})
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.urlopen(bad)
-            self.assertEqual(caught.exception.code, 403)
+            with caught.exception as response:
+                self.assertEqual(response.code, 403)
         finally:
             server.shutdown()
             worker.join()

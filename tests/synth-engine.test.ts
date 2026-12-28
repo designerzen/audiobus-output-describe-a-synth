@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mountApp } from "../src/app";
 import OutputDescribeSynth from "../src/output/output-describe-synth";
 import type { PatchPipeline, PreparedPatch } from "../src/output/types";
 
@@ -179,5 +180,93 @@ describe("full synth engine capabilities", () => {
     output.loadStarterPreset("glass-bell");
     expect(output.options.patch?.description).toContain("glass bell");
     expect(gui.querySelector("[data-pitch-pill]")?.textContent).toContain("C5");
+  });
+});
+
+describe("editing and standalone performance", () => {
+  it("groups continuous edits without touching PCM and invalidates redo after branching", async () => {
+    const audio = fullAudioContext();
+    const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext,
+      pipeline: { prepare: async () => samplePatch() } });
+    outputs.push(output);
+    await output.describe("cello");
+    const initial = output.options.patch;
+    audio.createBuffer.mockClear();
+    const encode = vi.spyOn(globalThis, "btoa");
+    try {
+      output.setShaping({ drive: 0.2 });
+      output.setShaping({ drive: 0.4 });
+      output.setEnvelope(0.5, 0.3);
+      output.undo();
+      expect(output.options.patch?.spec.attack).toBe(0.02);
+      expect(output.options.patch?.shaping?.drive).toBe(0.4);
+      output.undo();
+      expect(output.options.patch).toEqual(initial);
+      expect(output.canUndo).toBe(false);
+      output.redo();
+      output.setShaping({ transpose: 5 });
+      expect(output.canRedo).toBe(false);
+      expect(() => output.setShaping({ drive: 2 })).toThrow();
+      expect(output.options.patch?.shaping?.drive).toBe(0.4);
+      expect(audio.createBuffer).not.toHaveBeenCalled();
+      expect(encode).not.toHaveBeenCalled();
+      output.setShaping({ reverse: true });
+      output.undo();
+      expect(audio.createBuffer).toHaveBeenCalledTimes(2);
+    } finally { encode.mockRestore(); }
+    output.loadStarterPreset("glass-bell");
+    expect(output.canUndo || output.canRedo).toBe(false);
+  });
+
+  it("releases voices when changing voice keys or resetting a sustained channel", async () => {
+    const audio = fullAudioContext();
+    const output = new OutputDescribeSynth({ audioContext: audio as unknown as AudioContext,
+      pipeline: { prepare: async () => samplePatch() } });
+    outputs.push(output);
+    await output.describe("cello");
+    output.noteOn(60);
+    output.setShaping({ playMode: "mono" });
+    expect(audio.createBufferSource.mock.results[0].value.stop).toHaveBeenCalled();
+    output.noteOn(63);
+    output.sendCommand({ type: "controlChange", number: 64, value: 127 });
+    output.noteOff(63);
+    const source = audio.createBufferSource.mock.results[1].value;
+    expect(source.stop).not.toHaveBeenCalled();
+    output.sendCommand({ type: "controlChange", number: 121 });
+    expect(source.stop).toHaveBeenCalled();
+  });
+
+  it("recovers corrupt storage, allows keyboard play after a preset click and flushes edits", async () => {
+    const audio = { ...fullAudioContext(), close: vi.fn() };
+    vi.stubGlobal("AudioContext", class { constructor() { return audio; } });
+    const root = document.createElement("div");
+    document.body.append(root);
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      setItem: (key: string, value: string) => store.set(key, value),
+      getItem: (key: string) => store.get(key) ?? null,
+    });
+    localStorage.setItem("describe-synth-patch", "{}");
+    const destroy = mountApp(root);
+    try {
+      await Promise.resolve();
+      const preset = root.querySelector<HTMLButtonElement>(".starter-pill")!;
+      preset.click();
+      preset.focus();
+      preset.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", bubbles: true }));
+      const first = root.querySelector(".piano-key")!;
+      expect(first.getAttribute("aria-pressed")).toBe("true");
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "A", code: "KeyA" }));
+      expect(first.getAttribute("aria-pressed")).toBe("false");
+      const attack = root.querySelector<HTMLInputElement>("[data-attack]")!;
+      attack.value = "0.45";
+      attack.dispatchEvent(new Event("input"));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(JSON.parse(localStorage.getItem("describe-synth-patch")!).spec.attack).toBe(0.45);
+    } finally {
+      destroy();
+      root.remove();
+      vi.unstubAllGlobals();
+    }
   });
 });

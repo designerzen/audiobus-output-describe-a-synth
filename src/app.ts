@@ -50,6 +50,7 @@ export function mountApp(root: HTMLElement): () => void {
 
   const updateStarterHighlight = () => {
     starterButtons.forEach((btn, id) => {
+      btn.setAttribute("aria-pressed", String(activePreset === id));
       btn.dataset.active = String(activePreset === id);
     });
   };
@@ -88,10 +89,16 @@ export function mountApp(root: HTMLElement): () => void {
     patch,
     assetBaseUrl: new URL("describe-synth/", document.baseURI).href,
   });
+  if (!output.options.patch) {
+    activePreset = "cello";
+    output.loadStarterPreset(activePreset);
+    updateStarterHighlight();
+  }
   const events = new AbortController();
 
   starterButtons.forEach((btn, id) => {
     btn.addEventListener("click", () => {
+      releaseAll();
       activePreset = id;
       updateStarterHighlight();
       output.loadStarterPreset(id);
@@ -101,47 +108,67 @@ export function mountApp(root: HTMLElement): () => void {
   let baseOctave = 4;
   let sustainHeld = false;
   let phraseTimers: Array<ReturnType<typeof setTimeout>> = [];
-  const pressedOffsets = new Set<number>();
-  const activeMidiByOffset = new Map<number, number>();
   const keyButtons = new Map<number, HTMLButtonElement>();
   const keyLabels = new Map<number, HTMLSpanElement>();
-
-  const arp = new Arpeggiator(
-    (note, vel) => { void context.resume(); output.noteOn(note, vel); },
-    note => output.noteOff(note),
-  );
-
+  const channels = new Map<number, Arpeggiator>();
+  const channelArp = (channel: number) => {
+    let instance = channels.get(channel);
+    if (!instance) {
+      instance = new Arpeggiator(
+        (number, velocity) => output.sendCommand({ type: "noteOn", number, velocity, channel }),
+        number => output.sendCommand({ type: "noteOff", number, channel }),
+      );
+      const primary = channels.get(1);
+      if (primary) instance.configure(primary.config);
+      channels.set(channel, instance);
+    }
+    return instance;
+  };
+  const arp = channelArp(1);
+  const held = new Map<string, { note: number; channel: number }>();
+  const pointers = new Set<number>();
+  const highlight = (note: number) => {
+    const pressed = Array.from(held.values()).some(key => key.note === note);
+    keyButtons.get(note - (baseOctave + 1) * 12)?.setAttribute("aria-pressed", String(pressed));
+  };
+  const releaseKey = (id: string) => {
+    const key = held.get(id);
+    if (!key) return;
+    held.delete(id);
+    if (!Array.from(held.values()).some(other => other.note === key.note && other.channel === key.channel)) {
+      channelArp(key.channel).noteUp(key.note);
+    }
+    highlight(key.note);
+  };
+  const pressKey = (id: string, note: number, velocity = 108, channel = 1) => {
+    if (!output.options.patch || ["recording", "requesting-microphone"].includes(output.state.stage)) return;
+    if (held.get(id)?.note === note) return;
+    releaseKey(id);
+    const duplicate = Array.from(held.values()).some(other => other.note === note && other.channel === channel);
+    held.set(id, { note, channel });
+    highlight(note);
+    if (context.state !== "running") void context.resume();
+    if (!duplicate) channelArp(channel).noteDown(note, velocity);
+  };
+  const playOffset = (id: string, offset: number) => pressKey(id, (baseOctave + 1) * 12 + offset);
   const stopPhrase = () => {
+    const wasPlaying = phraseTimers.length > 0;
     phraseTimers.forEach(clearTimeout);
     phraseTimers = [];
-  };
-
-  const noteOnOffset = (offset: number) => {
-    if (!output.options.patch || ["recording", "requesting-microphone"].includes(output.state.stage)) return;
-    if (pressedOffsets.has(offset)) return;
-    const midi = Math.max(0, Math.min(127, (baseOctave + 1) * 12 + offset));
-    pressedOffsets.add(offset);
-    activeMidiByOffset.set(offset, midi);
-    keyButtons.get(offset)?.setAttribute("aria-pressed", "true");
-    void context.resume();
-    arp.noteDown(midi, 108);
-  };
-
-  const noteOffOffset = (offset: number) => {
-    pressedOffsets.delete(offset);
-    keyButtons.get(offset)?.setAttribute("aria-pressed", "false");
-    const midi = activeMidiByOffset.get(offset);
-    if (midi !== undefined) {
-      activeMidiByOffset.delete(offset);
-      arp.noteUp(midi);
-    }
+    for (const id of held.keys()) if (id.startsWith("demo:")) releaseKey(id);
+    if (wasPlaying && arp.config.latch && !Array.from(held.values()).some(key => key.channel === 1)) arp.clear();
+    const button = card.querySelector<HTMLButtonElement>("[data-demo-phrase]");
+    if (button) button.textContent = "▶ Demo";
   };
 
   const releaseAll = () => {
     stopPhrase();
-    arp.clear();
-    pressedOffsets.clear();
-    activeMidiByOffset.clear();
+    pointers.clear();
+    channels.forEach(instance => instance.clear());
+    held.clear();
+    sustainHeld = false;
+    card.querySelector("[data-sustain]")?.setAttribute("aria-pressed", "false");
+    output.stopPreview();
     keyButtons.forEach(button => button.setAttribute("aria-pressed", "false"));
     output.allNotesOff();
   };
@@ -177,6 +204,12 @@ export function mountApp(root: HTMLElement): () => void {
             <option value="1/16">1/16</option>
           </select>
           <input class="play-bpm" type="number" min="50" max="220" value="120" data-arp-bpm data-arp-controls aria-label="BPM" hidden>
+          <select class="play-select" data-arp-octaves data-arp-controls aria-label="Arp octaves" hidden>
+            <option value="1">1 oct</option><option value="2">2 oct</option>
+          </select>
+          <select class="play-select" data-arp-gate data-arp-controls aria-label="Arp gate length" hidden>
+            <option value="0.35">Short</option><option value="0.72" selected>Normal</option><option value="0.95">Long</option>
+          </select>
           <button type="button" class="play-btn" data-arp-latch aria-pressed="false" hidden>Latch</button>
         </div>
         <div class="play-group play-right">
@@ -209,20 +242,40 @@ export function mountApp(root: HTMLElement): () => void {
       keyButtons.set(item.offset, button);
       keyLabels.set(item.offset, labelSpan);
 
+      button.dataset.offset = String(item.offset);
       button.addEventListener("pointerdown", event => {
+        if (event.button !== 0) return;
         event.preventDefault();
-        try { button.setPointerCapture(event.pointerId); } catch { /* synthetic */ }
-        noteOnOffset(item.offset);
+        pointers.add(event.pointerId);
+        piano.setPointerCapture(event.pointerId);
+        playOffset("pointer:" + event.pointerId, item.offset);
       });
-      button.addEventListener("pointerup", () => noteOffOffset(item.offset));
-      button.addEventListener("lostpointercapture", () => noteOffOffset(item.offset));
-      button.addEventListener("pointercancel", () => noteOffOffset(item.offset));
-      button.addEventListener("keydown", event => { if ([" ", "Enter"].includes(event.key)) { event.preventDefault(); noteOnOffset(item.offset); } });
-      button.addEventListener("keyup", event => { if ([" ", "Enter"].includes(event.key)) noteOffOffset(item.offset); });
-      button.addEventListener("blur", () => noteOffOffset(item.offset));
+      const focusId = "focus:" + item.offset;
+      button.addEventListener("keydown", event => {
+        if ([" ", "Enter"].includes(event.key)) {
+          event.preventDefault();
+          if (!event.repeat) playOffset(focusId, item.offset);
+        }
+      });
+      button.addEventListener("keyup", event => { if ([" ", "Enter"].includes(event.key)) releaseKey(focusId); });
+      button.addEventListener("blur", () => releaseKey(focusId));
       piano.append(button);
     });
 
+    piano.addEventListener("pointermove", event => {
+      if (!pointers.has(event.pointerId)) return;
+      const key = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-offset]");
+      const id = "pointer:" + event.pointerId;
+      if (key && piano.contains(key)) playOffset(id, Number(key.dataset.offset));
+      else releaseKey(id);
+    });
+    const finishPointer = (event: PointerEvent) => {
+      pointers.delete(event.pointerId);
+      releaseKey("pointer:" + event.pointerId);
+    };
+    piano.addEventListener("pointerup", finishPointer);
+    piano.addEventListener("pointercancel", finishPointer);
+    piano.addEventListener("lostpointercapture", finishPointer);
     play.querySelector("[data-piano-host]")!.append(piano);
 
     const rangeEl = play.querySelector<HTMLElement>("[data-range]")!;
@@ -265,31 +318,36 @@ export function mountApp(root: HTMLElement): () => void {
       output.sendCommand({ type: "controlChange", number: 64, value: sustainHeld ? 127 : 0, channel: 1 });
     }, { signal: events.signal });
 
+    const octaves = play.querySelector<HTMLSelectElement>("[data-arp-octaves]")!;
+    const gate = play.querySelector<HTMLSelectElement>("[data-arp-gate]")!;
     const syncArp = () => {
       const mode = arpModeEl.value as ArpMode;
       const on = mode !== "off";
       arpControlNodes.forEach(el => { el.hidden = !on; });
       arpLatchBtn.hidden = !on;
-      arp.configure({ mode, rate: arpRateEl.value as ArpRate, bpm: Number(arpBpmEl.value) || 120 });
+      channels.forEach(instance => instance.configure({
+        mode, rate: arpRateEl.value as ArpRate, bpm: Number(arpBpmEl.value) || 120,
+        octaves: Number(octaves.value), gate: Number(gate.value),
+      }));
+      arpBpmEl.value = String(arp.config.bpm);
     };
+    octaves.addEventListener("change", syncArp);
+    gate.addEventListener("change", syncArp);
     arpModeEl.addEventListener("change", syncArp, { signal: events.signal });
     arpRateEl.addEventListener("change", syncArp, { signal: events.signal });
     arpBpmEl.addEventListener("change", syncArp, { signal: events.signal });
     arpLatchBtn.addEventListener("click", () => {
       const next = !arp.config.latch;
       arpLatchBtn.setAttribute("aria-pressed", String(next));
-      arp.configure({ latch: next });
+      channels.forEach(instance => instance.configure({ latch: next }));
     }, { signal: events.signal });
 
-    panicBtn.addEventListener("click", () => {
-      sustainHeld = false;
-      sustainBtn.setAttribute("aria-pressed", "false");
-      releaseAll();
-    }, { signal: events.signal });
+    panicBtn.addEventListener("click", releaseAll, { signal: events.signal });
 
     demoPhraseBtn.addEventListener("click", () => {
       if (!output.options.patch) return;
-      stopPhrase();
+      if (phraseTimers.length) { stopPhrase(); return; }
+      demoPhraseBtn.textContent = "■ Stop";
       void context.resume();
       const root = (baseOctave + 1) * 12;
       const eventsSeq: Array<{ at: number; dur: number; notes: number[]; vel: number }> = [
@@ -299,25 +357,42 @@ export function mountApp(root: HTMLElement): () => void {
         { at: 1500, dur: 700, notes: [root + 7, root + 11, root + 14], vel: 108 },
       ];
       for (const step of eventsSeq) {
-        phraseTimers.push(setTimeout(() => { step.notes.forEach(n => output.noteOn(n, step.vel)); }, step.at));
-        phraseTimers.push(setTimeout(() => { step.notes.forEach(n => output.noteOff(n)); }, step.at + step.dur));
+        phraseTimers.push(setTimeout(() => { step.notes.forEach(n => pressKey("demo:" + n, n, step.vel)); }, step.at));
+        phraseTimers.push(setTimeout(() => { step.notes.forEach(n => releaseKey("demo:" + n)); }, step.at + step.dur));
       }
+      const last = eventsSeq[eventsSeq.length - 1];
+      phraseTimers.push(setTimeout(stopPhrase, last.at + last.dur));
     }, { signal: events.signal });
 
     midiBridge = new MidiBridge(
-      command => { void context.resume(); output.sendCommand(command); },
+      command => {
+        const channel = command.channel ?? 1;
+        const id = "midi:" + channel + ":" + command.number;
+        if (command.type === "noteOn") pressKey(id, command.number, command.velocity, channel);
+        else if (command.type === "noteOff") releaseKey(id);
+        else {
+          if (command.type === "controlChange" && [120, 123].includes(command.number)) {
+            channels.get(channel)?.clear();
+            for (const [source, key] of held) if (key.channel === channel) releaseKey(source);
+          }
+          output.sendCommand(command);
+        }
+      },
       status => {
         if (!status.supported) { midiConnectBtn.hidden = true; return; }
-        midiConnectBtn.textContent = status.connected ? `MIDI: ${status.devices[0]}` : "MIDI Ready";
+        midiConnectBtn.title = status.error ?? status.devices.join(", ");
+        midiConnectBtn.textContent = status.error ? "Retry MIDI" : status.connected ? `MIDI: ${status.devices[0]}` : "MIDI Ready";
         midiConnectBtn.setAttribute("aria-pressed", String(status.connected));
       },
+      undefined, releaseAll,
     );
     if (!MidiBridge.isSupported()) midiConnectBtn.hidden = true;
-    midiConnectBtn.addEventListener("click", () => { void midiBridge?.connect(); }, { signal: events.signal });
+    midiConnectBtn.addEventListener("click", () => { void context.resume(); void midiBridge?.connect(); }, { signal: events.signal });
 
     const updateKeyboard = () => {
       const ready = !!output.options.patch;
       const blocked = !ready || ["recording", "requesting-microphone"].includes(output.state.stage);
+      if (blocked) releaseAll();
       keyButtons.forEach(button => { button.disabled = blocked; });
       demoPhraseBtn.disabled = blocked;
     };
@@ -329,36 +404,55 @@ export function mountApp(root: HTMLElement): () => void {
   void mount();
 
   window.addEventListener("keydown", event => {
+    if (event.key === "Escape") { releaseAll(); return; }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey &&
+        !(event.target instanceof Element && event.target.closest("input,textarea,[contenteditable=true]"))) {
+      const key = event.key.toLowerCase();
+      if (key === "z" || key === "y") {
+        event.preventDefault();
+        if (key === "y" || event.shiftKey) output.redo();
+        else output.undo();
+        return;
+      }
+    }
     if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
-    const interactive = event.target instanceof Element ? event.target.closest("input,textarea,select,button,summary,[contenteditable=true]") : null;
+    const interactive = event.target instanceof Element ? event.target.closest("input:not([type=range]),textarea,select,[contenteditable=true]") : null;
     if (interactive && !interactive.closest(".demo-piano")) return;
     const lower = event.key.toLowerCase();
     if (lower === "z") { card.querySelector<HTMLButtonElement>("[data-oct-down]")?.click(); return; }
     if (lower === "x") { card.querySelector<HTMLButtonElement>("[data-oct-up]")?.click(); return; }
     const found = CHROMATIC_KEYS.find(k => k.key === lower);
-    if (found) { event.preventDefault(); noteOnOffset(found.offset); }
+    if (found) { event.preventDefault(); playOffset("key:" + (event.code || lower), found.offset); }
   }, { signal: events.signal });
 
   window.addEventListener("keyup", event => {
-    const lower = event.key.toLowerCase();
-    const found = CHROMATIC_KEYS.find(k => k.key === lower);
-    if (found) noteOffOffset(found.offset);
+    releaseKey("key:" + (event.code || event.key.toLowerCase()));
   }, { signal: events.signal });
 
   window.addEventListener("blur", releaseAll, { signal: events.signal });
+  let pendingSave: ReturnType<typeof setTimeout> | undefined;
+  const flushPatch = () => {
+    if (pendingSave === undefined) return;
+    clearTimeout(pendingSave);
+    pendingSave = undefined;
+    try { localStorage.setItem("describe-synth-patch", JSON.stringify(output.options.patch)); }
+    catch { /* Storage may be unavailable or full. */ }
+  };
+  window.addEventListener("pagehide", flushPatch, { signal: events.signal });
   output.addEventListener(EVENT_CONFIGURATION_CHANGED, () => {
     if (output.options.patch?.model !== "factory-starter-synth") {
       activePreset = null;
       updateStarterHighlight();
     }
-    try { localStorage.setItem("describe-synth-patch", JSON.stringify(output.options.patch)); }
-    catch { /* ignore */ }
+    clearTimeout(pendingSave);
+    pendingSave = setTimeout(flushPatch, 350);
   }, { signal: events.signal });
 
   return () => {
     active = false;
     stopPhrase();
-    arp.destroy();
+    flushPatch();
+    channels.forEach(instance => instance.destroy());
     midiBridge?.destroy();
     modelSetup?.destroy();
     events.abort();

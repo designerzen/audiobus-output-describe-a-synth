@@ -68,3 +68,43 @@ describe("Arpeggiator", () => {
     arp.destroy();
   });
 });
+
+describe("live arpeggiator changes", () => {
+  it("transfers held notes between direct and clocked play without hanging voices", () => {
+    vi.useFakeTimers();
+    const on = vi.fn(), off = vi.fn();
+    const arp = new Arpeggiator(on, off);
+    arp.noteDown(60, 47);
+    arp.configure({ mode: "up" });
+    expect(off).toHaveBeenCalledWith(60);
+    arp.noteDown(67, 96);
+    vi.advanceTimersByTime(250);
+    expect(on).toHaveBeenLastCalledWith(67, 96);
+    arp.configure({ mode: "off" });
+    expect(on.mock.calls.slice(-2)).toEqual([[60, 47], [67, 96]]);
+    arp.clear();
+    expect(off.mock.calls.slice(-2)).toEqual([[60], [67]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retains chord dynamics when latching mid-play and expanding octaves", () => {
+    vi.useFakeTimers();
+    const on = vi.fn();
+    const arp = new Arpeggiator(on, vi.fn());
+    arp.configure({ mode: "up", octaves: 2 });
+    arp.noteDown(60, 35);
+    arp.noteDown(72, 112);
+    arp.configure({ latch: true });
+    arp.noteUp(60);
+    arp.noteUp(72);
+    vi.advanceTimersByTime(750);
+    expect(on.mock.calls).toEqual([[60, 35], [72, 112], [84, 112], [60, 35]]);
+    arp.configure({ latch: false });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ignores incomplete note and controller messages", () => {
+    expect(parseMidiMessage([0x90, 60])).toBeNull();
+    expect(parseMidiMessage([0xb0, 64])).toBeNull();
+  });
+});

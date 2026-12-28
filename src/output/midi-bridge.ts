@@ -6,6 +6,7 @@ export function parseMidiMessage(data: Uint8Array | number[]): NoteCommand | nul
   const status = data[0];
   if (status < 0x80 || status >= 0xf0) return null;
   const type = status & 0xf0;
+  if (type !== 0xd0 && data.length < 3) return null;
   const channel = (status & 0x0f) + 1;
   const d1 = data[1] & 0x7f;
   const d2 = data.length > 2 ? data[2] & 0x7f : 0;
@@ -48,6 +49,7 @@ export class MidiBridge {
     private onCommand: (command: NoteCommand) => void,
     private onStatus?: (status: MidiStatus) => void,
     private onActivity?: () => void,
+    private onDisconnect?: () => void,
   ) {}
 
   static isSupported(): boolean {
@@ -102,6 +104,7 @@ export class MidiBridge {
       if (!current.has(old)) {
         old.onmidimessage = null;
         this.boundInputs.delete(old);
+        this.onDisconnect?.();
       }
     }
     const status: MidiStatus = { supported: true, connected: devices.length > 0, devices };
