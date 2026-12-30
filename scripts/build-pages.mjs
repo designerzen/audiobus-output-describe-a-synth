@@ -13,6 +13,9 @@ for (const entry of await readdir(resolve(root, "public/describe-synth"))) {
   if (entry !== "models") await cp(resolve(root, "public/describe-synth", entry), resolve(target, "describe-synth", entry), { recursive: true });
 }
 await cp(resolve(root, "public/icon.svg"), resolve(target, "icon.svg"));
+await cp(resolve(root, "public/favicon.svg"), resolve(target, "favicon.svg"));
+await cp(resolve(root, "public/favicon.ico"), resolve(target, "favicon.ico"));
+await cp(resolve(root, "public/apple-touch-icon.png"), resolve(target, "apple-touch-icon.png"));
 await writeFile(resolve(target, ".nojekyll"), "");
 async function size(path) {
   const info = await stat(path);
